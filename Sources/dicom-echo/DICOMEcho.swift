@@ -25,6 +25,8 @@ struct DICOMEcho: AsyncParsableCommand {
               dicom-echo 192.168.1.100:11112 --aet TEST_SCU --count 10 --stats
               dicom-echo server:11112 --aet TEST_SCU --verbose
               dicom-echo server:11112 --aet TEST_SCU --diagnose
+              dicom-echo server:11112 --aet TEST_SCU --sop-class CTImageStorage
+              dicom-echo server:11112 --aet TEST_SCU --sop-class 1.2.840.10008.5.1.4.1.1.2 --transfer-syntax htj2k-lossless,htj2k
             """,
         version: "1.0.0"
     )
@@ -46,6 +48,12 @@ struct DICOMEcho: AsyncParsableCommand {
     
     @Option(name: .long, help: "Connection timeout in seconds (default: 30)")
     var timeout: Int = 30
+
+    @Option(name: .long, help: "Optional single SOP Class UID or PS3.6 Keyword to probe during association negotiation (e.g. CTImageStorage or 1.2.840.10008.5.1.4.1.1.2)")
+    var sopClass: String?
+
+    @Option(name: .long, help: "Transfer syntax(es) to probe for --sop-class: single value, comma-separated list, or 'all' (default: all when --sop-class is set; requires --sop-class). Available: \(TransferSyntax.negotiableImageTokens.joined(separator: ", "))")
+    var transferSyntax: String?
     
     @Flag(name: .long, help: "Show statistics (min/avg/max round-trip time)")
     var stats: Bool = false
@@ -64,6 +72,17 @@ struct DICOMEcho: AsyncParsableCommand {
         guard count > 0 else {
             throw ValidationError("Count must be greater than 0")
         }
+
+        // Validate and resolve optional presentation context probe
+        let probe: PresentationContextProbe?
+        do {
+            probe = try PresentationContextProbe.resolve(
+                sopClass: sopClass,
+                transferSyntax: transferSyntax
+            )
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
         
         // Verbose header via the SHARED NetworkConsole formatter (DICOMNetwork),
         // printed to STDOUT so the parity harness (which diffs the binary's
@@ -73,13 +92,14 @@ struct DICOMEcho: AsyncParsableCommand {
             emit(NetworkConsole.echoHeader(
                 host: serverInfo.host, port: serverInfo.port,
                 callingAE: aet, calledAE: calledAet,
-                timeout: timeout, count: count))
+                timeout: timeout, count: count,
+                probe: probe))
         }
         
         if diagnose {
-            try await runDiagnostics(serverInfo: serverInfo)
+            try await runDiagnostics(serverInfo: serverInfo, probe: probe)
         } else {
-            try await runEcho(serverInfo: serverInfo)
+            try await runEcho(serverInfo: serverInfo, probe: probe)
         }
         
         #else
@@ -88,10 +108,11 @@ struct DICOMEcho: AsyncParsableCommand {
     }
     
     #if canImport(Network)
-    func runEcho(serverInfo: (host: String, port: UInt16)) async throws {
+    func runEcho(serverInfo: (host: String, port: UInt16), probe: PresentationContextProbe? = nil) async throws {
         var results: [VerificationResult] = []
         var successCount = 0
         var failureCount = 0
+        var deferredProbeResult: PresentationContextProbeResult?
         
         for i in 1...count {
             if verbose && count > 1 {
@@ -104,7 +125,8 @@ struct DICOMEcho: AsyncParsableCommand {
                     port: serverInfo.port,
                     callingAE: aet,
                     calledAE: calledAet,
-                    timeout: TimeInterval(timeout)
+                    timeout: TimeInterval(timeout),
+                    probe: i == 1 ? probe : nil
                 )
 
                 results.append(result)
@@ -116,7 +138,13 @@ struct DICOMEcho: AsyncParsableCommand {
                     if verbose || count == 1 {
                         emit(NetworkConsole.echoSuccess(
                             remoteAE: result.remoteAETitle, status: result.status, rtt: result.roundTripTime))
+                        if let probeResult = result.probeResult {
+                            emit(NetworkConsole.echoProbeResult(probeResult))
+                        }
                     } else {
+                        if let probeResult = result.probeResult {
+                            deferredProbeResult = probeResult
+                        }
                         emit(NetworkConsole.echoProgressDot())
                         fflush(stdout)
                     }
@@ -143,6 +171,9 @@ struct DICOMEcho: AsyncParsableCommand {
 
         if count > 1 && !verbose {
             emit(NetworkConsole.echoDotsTerminator()) // New line after dots
+            if let probeResult = deferredProbeResult {
+                emit(NetworkConsole.echoProbeResult(probeResult))
+            }
         }
 
         // Print summary (multi-echo runs or --stats) via the SHARED formatter.
@@ -160,7 +191,7 @@ struct DICOMEcho: AsyncParsableCommand {
         }
     }
     
-    func runDiagnostics(serverInfo: (host: String, port: UInt16)) async throws {
+    func runDiagnostics(serverInfo: (host: String, port: UInt16), probe: PresentationContextProbe? = nil) async throws {
         // All diagnostics chrome flows through the SHARED NetworkConsole formatter so
         // the CLI and the Studio panel emit byte-identical output.
         emit(NetworkConsole.echoDiagnoseHeader())
@@ -174,10 +205,14 @@ struct DICOMEcho: AsyncParsableCommand {
                 port: serverInfo.port,
                 callingAE: aet,
                 calledAE: calledAet,
-                timeout: TimeInterval(timeout)
+                timeout: TimeInterval(timeout),
+                probe: probe
             )
             emit(NetworkConsole.echoDiagnoseBasicResult(
                 success: result.success, status: result.status, rtt: result.roundTripTime))
+            if result.success, let probeResult = result.probeResult {
+                emit(NetworkConsole.echoProbeResult(probeResult))
+            }
         } catch {
             emit(NetworkConsole.echoDiagnoseBasicError(error.localizedDescription))
             throw ExitCode(1)

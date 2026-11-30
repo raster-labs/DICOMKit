@@ -791,7 +791,8 @@ public enum NetworkConsole {
     public static func echoHeader(
         host: String, port: UInt16,
         callingAE: String, calledAE: String,
-        timeout: Int, count: Int
+        timeout: Int, count: Int,
+        probe: PresentationContextProbe? = nil
     ) -> String {
         var out = rule("DICOM Echo (C-ECHO)")
         out += field("Server:", "\(host):\(port)")
@@ -799,7 +800,41 @@ public enum NetworkConsole {
         out += field("Called AE Title:", calledAE)
         out += field("Timeout:", "\(timeout)s")
         out += field("Count:", "\(count)")
+        if let probe {
+            let sopLabel = probe.sopClassName.map { "\($0) (\(probe.sopClassUID))" } ?? probe.sopClassUID
+            out += field("SOP Class:", sopLabel)
+            out += field("Transfer Syntaxes:", "\(probe.transferSyntaxes.count) proposed")
+        }
         out += "\n"
+        return out
+    }
+
+    /// Separate Accepted vs. Rejected Transfer Syntax report for a Presentation Context
+    /// capability probe returned alongside a successful C-ECHO (PS3.8 Table 9-18).
+    public static func echoProbeResult(_ probeResult: PresentationContextProbeResult) -> String {
+        let sopLabel = probeResult.sopClassName.map { "\($0) (\(probeResult.sopClassUID))" } ?? probeResult.sopClassUID
+        let total = probeResult.totalProbed
+        var out = "\nPresentation Context Negotiation:\n"
+        out += "  SOP Class: \(sopLabel)\n"
+
+        out += "\n  Accepted Transfer Syntaxes (\(probeResult.accepted.count)/\(total)):\n"
+        if probeResult.accepted.isEmpty {
+            out += "    (none)\n"
+        } else {
+            for entry in probeResult.accepted {
+                out += "    ✓ \(entry.transferSyntax.displayName) (\(entry.transferSyntax.uid))\n"
+            }
+        }
+
+        out += "\n  Rejected Transfer Syntaxes (\(probeResult.rejected.count)/\(total)):\n"
+        if probeResult.rejected.isEmpty {
+            out += "    (none)\n"
+        } else {
+            for entry in probeResult.rejected {
+                out += "    ✗ \(entry.transferSyntax.displayName) (\(entry.transferSyntax.uid)) — \(entry.result.description)\n"
+            }
+        }
+
         return out
     }
 

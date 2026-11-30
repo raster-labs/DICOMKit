@@ -66,8 +66,8 @@ public enum SRDocumentType: String, Sendable, Equatable, Hashable, CaseIterable,
     public var coreDocumentType: DICOMCore.SRDocumentType {
         switch self {
         case .basicText: return .basicTextSR
-        case .enhanced, .measurementReport: return .enhancedSR
-        case .comprehensive: return .comprehensiveSR
+        case .enhanced: return .enhancedSR
+        case .comprehensive, .measurementReport: return .comprehensiveSR
         case .comprehensive3D: return .comprehensive3DSR
         case .extensible: return .extensibleSR
         case .keyObjectSelection: return .keyObjectSelectionDocument
@@ -1019,12 +1019,18 @@ public struct TrackedMeasurement: Sendable, Equatable, Hashable, Identifiable {
     public let value: Double
     /// Measurement unit (UCUM).
     public let unit: CodedConcept
+    /// Optional explicit measurement concept (e.g. Length, Diameter, Long Axis, Short Axis, Area, Volume).
+    public let measurementConcept: CodedConcept?
     /// Time point.
     public let timePoint: MeasurementTimePoint
     /// Tracking method.
     public let trackingMethod: LesionTrackingMethod
     /// Finding site (coded).
     public let findingSite: CodedConcept?
+    /// Optional laterality modifier (coded, e.g. Left, Right, Bilateral).
+    public let laterality: CodedConcept?
+    /// Optional clinical finding (coded, e.g. Lesion, Mass, Nodule, Cyst).
+    public let finding: CodedConcept?
 
     public init(
         id: UUID = UUID(),
@@ -1032,18 +1038,24 @@ public struct TrackedMeasurement: Sendable, Equatable, Hashable, Identifiable {
         trackingUID: String = "",
         value: Double,
         unit: CodedConcept,
+        measurementConcept: CodedConcept? = nil,
         timePoint: MeasurementTimePoint = .baseline,
         trackingMethod: LesionTrackingMethod = .recist,
-        findingSite: CodedConcept? = nil
+        findingSite: CodedConcept? = nil,
+        laterality: CodedConcept? = nil,
+        finding: CodedConcept? = nil
     ) {
         self.id = id
         self.trackingIdentifier = trackingIdentifier
         self.trackingUID = trackingUID
         self.value = value
         self.unit = unit
+        self.measurementConcept = measurementConcept
         self.timePoint = timePoint
         self.trackingMethod = trackingMethod
         self.findingSite = findingSite
+        self.laterality = laterality
+        self.finding = finding
     }
 
     /// Returns a copy with updated value.
@@ -1051,9 +1063,12 @@ public struct TrackedMeasurement: Sendable, Equatable, Hashable, Identifiable {
         TrackedMeasurement(
             id: id, trackingIdentifier: trackingIdentifier,
             trackingUID: trackingUID, value: newValue,
-            unit: unit, timePoint: timePoint,
+            unit: unit, measurementConcept: measurementConcept,
+            timePoint: timePoint,
             trackingMethod: trackingMethod,
-            findingSite: findingSite
+            findingSite: findingSite,
+            laterality: laterality,
+            finding: finding
         )
     }
 }

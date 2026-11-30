@@ -207,7 +207,11 @@ public enum ClinicalSRMeasurementUnit: String, Sendable, Equatable, Hashable, Ca
     case millimeter = "mm"
     case centimeter = "cm"
     case squareMillimeter = "mm2"
+    case squareCentimeter = "cm2"
+    case cubicMillimeter = "mm3"
+    case cubicCentimeter = "cm3"
     case milliliter = "ml"
+    case degree = "deg"
     case hounsfieldUnit = "[hnsf'U]"
 
     public var id: String { rawValue }
@@ -238,19 +242,141 @@ public enum ClinicalSRMeasurementUnit: String, Sendable, Equatable, Hashable, Ca
 public struct ClinicalSRMeasurementEntry: Sendable, Equatable, Hashable, Identifiable {
     public let id: UUID
     public var label: String
+    public var trackingUID: String
     public var value: Double
     public var unit: ClinicalSRMeasurementUnit
+    /// Specific measurement concept (e.g. `Length`, `Diameter`, `Long Axis`, `Short Axis`, `Width`, `Area`, `Volume`);
+    /// when `nil`, inferred from `label` or `unit.quantityConcept`.
+    public var measurementConcept: DICOMCore.CodedConcept?
+    /// Anatomical structure being measured (`Finding Site (363698007, SCT)`), e.g., `Kidney`, `Liver`, `Aorta`.
+    public var findingSite: DICOMCore.CodedConcept?
+    /// Anatomical laterality (`Laterality (272741003, SCT)`), e.g., `Left`, `Right`, `Bilateral`.
+    public var laterality: DICOMCore.CodedConcept?
+    /// Clinical finding (`Finding (121071, DCM)`), e.g., `Lesion`, `Mass`, `Nodule`, `Cyst`.
+    public var finding: DICOMCore.CodedConcept?
+    /// Optional topographical modifier (`Topographical modifier (106233006, SCT)`).
+    public var topographicalModifier: DICOMCore.CodedConcept?
+    /// Optional longitudinal time point (`Time Point (C2348792, UMLS)`).
+    public var timePoint: String?
+    /// Optional source image SOP Class UID.
+    public var sourceSOPClassUID: String?
+    /// Optional source image SOP Instance UID.
+    public var sourceSOPInstanceUID: String?
+    /// Optional 1-based source frame numbers.
+    public var sourceFrameNumbers: [Int]?
+    /// Optional 2D spatial coordinate graphic type.
+    public var graphicType: DICOMCore.GraphicType?
+    /// Optional 2D spatial coordinate data `[col1, row1, ...]`.
+    public var graphicData: [Float]?
 
     public init(
         id: UUID = UUID(),
         label: String = "Lesion 1",
+        trackingUID: String? = nil,
         value: Double = 10.0,
-        unit: ClinicalSRMeasurementUnit = .millimeter
+        unit: ClinicalSRMeasurementUnit = .millimeter,
+        measurementConcept: DICOMCore.CodedConcept? = nil,
+        findingSite: DICOMCore.CodedConcept? = nil,
+        laterality: DICOMCore.CodedConcept? = nil,
+        finding: DICOMCore.CodedConcept? = nil,
+        topographicalModifier: DICOMCore.CodedConcept? = nil,
+        timePoint: String? = nil,
+        sourceSOPClassUID: String? = nil,
+        sourceSOPInstanceUID: String? = nil,
+        sourceFrameNumbers: [Int]? = nil,
+        graphicType: DICOMCore.GraphicType? = nil,
+        graphicData: [Float]? = nil
     ) {
         self.id = id
         self.label = label
+        self.trackingUID = trackingUID ?? UIDGenerator.generateUID().value
         self.value = value
         self.unit = unit
+        self.measurementConcept = measurementConcept
+        self.findingSite = findingSite
+        self.laterality = laterality
+        self.finding = finding
+        self.topographicalModifier = topographicalModifier
+        self.timePoint = timePoint
+        self.sourceSOPClassUID = sourceSOPClassUID
+        self.sourceSOPInstanceUID = sourceSOPInstanceUID
+        self.sourceFrameNumbers = sourceFrameNumbers
+        self.graphicType = graphicType
+        self.graphicData = graphicData
+    }
+
+    /// Creates a `ClinicalSRMeasurementEntry` from an `SRClinicalCatalog.AnatomicalMeasurementPreset`.
+    public static func fromPreset(
+        _ preset: DICOMCore.SRClinicalCatalog.AnatomicalMeasurementPreset,
+        value: Double = 10.0
+    ) -> ClinicalSRMeasurementEntry {
+        let mappedUnit = ClinicalSRMeasurementUnit(rawValue: preset.defaultUnit.codeValue) ?? .millimeter
+        return ClinicalSRMeasurementEntry(
+            label: preset.trackingIdentifier,
+            value: value,
+            unit: mappedUnit,
+            measurementConcept: preset.measurementConcept,
+            findingSite: preset.findingSite,
+            laterality: preset.laterality,
+            finding: preset.finding
+        )
+    }
+
+    /// Converts this entry into a shared `DICOMKit.AnatomicalMeasurement`, automatically inferring
+    /// anatomical site, laterality, finding, and measurement concept from `label` when not explicitly set.
+    public func toAnatomicalMeasurement(
+        defaultImageReference: ImageReference? = nil
+    ) -> AnatomicalMeasurement {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = DICOMAnnotationLabelParser.parse(
+            trimmedLabel,
+            defaultConcept: measurementConcept ?? unit.quantityConcept
+        )
+        let resolvedTrackingID: String = {
+            if findingSite != nil || laterality != nil || finding != nil {
+                return trimmedLabel.isEmpty ? "Measurement" : trimmedLabel
+            }
+            if let parsedTrack = parsed.trackingIdentifier, !parsedTrack.isEmpty {
+                return parsedTrack
+            }
+            return trimmedLabel.isEmpty ? "Measurement" : trimmedLabel
+        }()
+        let resolvedConcept = measurementConcept ?? parsed.measurementConcept ?? unit.quantityConcept
+        let resolvedSite = findingSite ?? parsed.findingSite
+        let resolvedLat = laterality ?? parsed.laterality
+        let resolvedFinding = finding ?? parsed.finding
+
+        let effectiveImageRef: ImageReference? = {
+            if let sopUID = sourceSOPInstanceUID, !sopUID.isEmpty {
+                let sopClass = sourceSOPClassUID
+                    ?? defaultImageReference?.sopReference.sopClassUID
+                    ?? "1.2.840.10008.5.1.4.1.1.2"
+                return ImageReference(
+                    sopClassUID: sopClass,
+                    sopInstanceUID: sopUID,
+                    frameNumbers: sourceFrameNumbers ?? defaultImageReference?.frameNumbers,
+                    presentationStateReference: defaultImageReference?.presentationStateReference
+                )
+            }
+            return defaultImageReference
+        }()
+
+        return AnatomicalMeasurement(
+            id: id,
+            trackingIdentifier: resolvedTrackingID,
+            trackingUID: trackingUID,
+            measurementConcept: resolvedConcept,
+            value: value,
+            unit: unit.ucumConcept,
+            finding: resolvedFinding,
+            findingSite: resolvedSite,
+            laterality: resolvedLat,
+            topographicalModifier: topographicalModifier,
+            timePoint: timePoint,
+            sourceImage: effectiveImageRef,
+            graphicType: graphicType,
+            graphicData: graphicData
+        )
     }
 }
 
@@ -754,8 +880,7 @@ extension ImageViewerViewModel {
         appendNarrativeSection(impressionsHeading, impressionText)
         appendNarrativeSection(recsHeading, recsText)
 
-        // Quantitative clinical measurements + drawn viewer annotations
-        var measurementGroups: [AnyContentItem] = []
+        // Quantitative clinical measurements + drawn viewer annotations via shared `SharedClinicalSRGenerator`
         let primaryImg = targetImages.first
         let primaryImageRef: ImageReference? = primaryImg.map {
             ImageReference(
@@ -765,95 +890,49 @@ extension ImageViewerViewModel {
             )
         }
 
-        for entry in clinicalSRDraft.measurements {
-            let trimmedLabel = entry.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            var groupChildren: [AnyContentItem] = [
-                AnyContentItem(TextContentItem(
-                    conceptName: trackingIDConcept,
-                    textValue: trimmedLabel.isEmpty ? "Measurement" : trimmedLabel,
-                    relationshipType: .hasObsContext
-                )),
-                AnyContentItem(UIDRefContentItem(
-                    conceptName: trackingUIDConcept,
-                    uidValue: UIDGenerator.generateUID().value,
-                    relationshipType: .hasObsContext
-                ))
-            ]
-            var numChildren: [AnyContentItem] = []
-            if let primaryImageRef {
-                numChildren.append(AnyContentItem(ImageContentItem(
-                    conceptName: DICOMCore.SRClinicalCatalog.sourceOfMeasurementConcept,
-                    imageReference: primaryImageRef,
-                    relationshipType: .inferredFrom
-                )))
-            }
-            groupChildren.append(AnyContentItem(NumericContentItem(
-                conceptName: entry.unit.quantityConcept,
-                value: entry.value,
-                units: entry.unit.ucumConcept,
-                relationshipType: .contains,
-                contentItems: numChildren
-            )))
-            measurementGroups.append(AnyContentItem(ContainerContentItem(
-                conceptName: groupConcept,
-                continuityOfContent: .separate,
-                contentItems: groupChildren,
-                relationshipType: .contains
-            )))
+        var allAnatomicalMeasurements: [AnatomicalMeasurement] = clinicalSRDraft.measurements.map {
+            $0.toAnatomicalMeasurement(defaultImageReference: primaryImageRef)
         }
+        var nonMeasurementAnnotations: [DICOMAnnotation] = []
 
         if clinicalSRDraft.includeDrawnAnnotations {
-            for (idx, drawn) in collectedDrawnAnnotationsForDraft().enumerated() {
+            let drawnItems = collectedDrawnAnnotationsForDraft()
+            for drawn in drawnItems {
                 let imgRef = ImageReference(
                     sopClassUID: drawn.identity.sopClassUID,
                     sopInstanceUID: drawn.identity.sopInstanceUID,
                     frameNumbers: drawn.annotation.referencedFrameNumbers,
                     presentationStateReference: prByImage[drawn.identity.sopInstanceUID]?.ref
                 )
-                let label = !drawn.annotation.text.isEmpty ? drawn.annotation.text : "ROI-\(idx + 1)"
-                var groupChildren: [AnyContentItem] = [
-                    AnyContentItem(TextContentItem(
-                        conceptName: trackingIDConcept,
-                        textValue: label,
-                        relationshipType: .hasObsContext
-                    )),
-                    AnyContentItem(UIDRefContentItem(
-                        conceptName: trackingUIDConcept,
-                        uidValue: UIDGenerator.generateUID().value,
-                        relationshipType: .hasObsContext
-                    ))
-                ]
-                if !drawn.annotation.points.isEmpty {
-                    let coords = drawn.annotation.points.flatMap { [Float($0.x), Float($0.y)] }
-                    let gType: DICOMCore.GraphicType = drawn.annotation.points.count == 1 ? .point : .polyline
-                    let selectedImg = AnyContentItem(ImageContentItem(
-                        conceptName: nil,
-                        imageReference: imgRef,
-                        relationshipType: .selectedFrom
-                    ))
-                    groupChildren.append(AnyContentItem(SpatialCoordinatesContentItem(
-                        conceptName: regionConcept,
-                        graphicType: gType,
-                        graphicData: coords,
-                        relationshipType: .contains,
-                        contentItems: [selectedImg]
-                    )))
+                let fileDS = (drawn.identity.filePath == filePath)
+                    ? ds
+                    : (try? DICOMFile.read(from: URL(fileURLWithPath: drawn.identity.filePath), options: .metadataOnly))?.dataSet
+                let extractedMeasurements = SharedClinicalSRGenerator.anatomicalMeasurements(
+                    from: [drawn.annotation],
+                    sourceDataSet: fileDS ?? ds,
+                    defaultImageReference: imgRef,
+                    presentationStateReference: prByImage[drawn.identity.sopInstanceUID]?.ref,
+                    imageWidth: max(1, drawn.identity.columns),
+                    imageHeight: max(1, drawn.identity.rows)
+                )
+                if !extractedMeasurements.isEmpty {
+                    allAnatomicalMeasurements.append(contentsOf: extractedMeasurements)
+                } else {
+                    var copy = drawn.annotation
+                    copy.referencedSOPClassUID = drawn.identity.sopClassUID
+                    copy.referencedSOPInstanceUID = drawn.identity.sopInstanceUID
+                    nonMeasurementAnnotations.append(copy)
                 }
-                if !drawn.annotation.text.isEmpty {
-                    groupChildren.append(AnyContentItem(TextContentItem(
-                        conceptName: commentConcept,
-                        textValue: drawn.annotation.text,
-                        relationshipType: .contains
-                    )))
-                }
-                measurementGroups.append(AnyContentItem(ContainerContentItem(
-                    conceptName: groupConcept,
-                    continuityOfContent: .separate,
-                    contentItems: groupChildren,
-                    relationshipType: .contains
-                )))
             }
         }
+
+        let measurementGroups = SharedClinicalSRGenerator.buildMeasurementGroupContainerItems(
+            from: allAnatomicalMeasurements,
+            nonMeasurementAnnotations: nonMeasurementAnnotations,
+            defaultImageReference: primaryImageRef,
+            imageWidth: max(1, imageColumns),
+            imageHeight: max(1, imageRows)
+        )
 
         if !measurementGroups.isEmpty {
             rootItems.append(AnyContentItem(ContainerContentItem(
@@ -974,61 +1053,51 @@ extension ImageViewerViewModel {
             )
         }
 
-        for entry in clinicalSRDraft.measurements {
-            let sources: [MeasurementSource] = primaryImageRef.map {
-                [.image(
-                    purpose: DICOMCore.SRClinicalCatalog.sourceOfMeasurementConcept,
-                    image: $0
-                )]
-            } ?? []
-            let group = MeasurementGroupData(
-                trackingIdentifier: entry.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Measurement" : entry.label,
-                trackingUID: UIDGenerator.generateUID().value,
-                contents: [
-                    .measurementWithContent(
-                        conceptName: entry.unit.quantityConcept,
-                        value: entry.value,
-                        units: entry.unit.ucumConcept,
-                        content: MeasurementContent(sources: sources)
-                    )
-                ]
-            )
-            builder = builder.addMeasurementGroup(group)
+        var allAnatomicalMeasurements: [AnatomicalMeasurement] = clinicalSRDraft.measurements.map {
+            $0.toAnatomicalMeasurement(defaultImageReference: primaryImageRef)
         }
+        var nonMeasurementAnnotations: [DICOMAnnotation] = []
 
         if clinicalSRDraft.includeDrawnAnnotations {
-            for (idx, drawn) in collectedDrawnAnnotationsForDraft().enumerated() {
+            let drawnItems = collectedDrawnAnnotationsForDraft()
+            for drawn in drawnItems {
                 let imgRef = ImageReference(
                     sopClassUID: drawn.identity.sopClassUID,
                     sopInstanceUID: drawn.identity.sopInstanceUID,
                     frameNumbers: drawn.annotation.referencedFrameNumbers,
                     presentationStateReference: prByImage[drawn.identity.sopInstanceUID]?.ref
                 )
-                var contents: [MeasurementGroupContent] = []
-                if !drawn.annotation.points.isEmpty {
-                    let coords = drawn.annotation.points.flatMap { [Float($0.x), Float($0.y)] }
-                    let gType: DICOMCore.GraphicType = drawn.annotation.points.count == 1 ? .point : .polyline
-                    contents.append(.spatialCoordinatesOnImage(
-                        conceptName: DICOMCore.SRClinicalCatalog.imageRegionConcept,
-                        graphicType: gType,
-                        graphicData: coords,
-                        sourceImage: imgRef
-                    ))
-                }
-                if !drawn.annotation.text.isEmpty {
-                    contents.append(.text(
-                        conceptName: DICOMCore.SRClinicalCatalog.commentConcept,
-                        value: drawn.annotation.text
-                    ))
-                }
-                if !contents.isEmpty {
-                    builder = builder.addMeasurementGroup(MeasurementGroupData(
-                        trackingIdentifier: !drawn.annotation.text.isEmpty ? drawn.annotation.text : "ROI-\(idx + 1)",
-                        trackingUID: UIDGenerator.generateUID().value,
-                        contents: contents
-                    ))
+                let fileDS = (drawn.identity.filePath == filePath)
+                    ? ds
+                    : (try? DICOMFile.read(from: URL(fileURLWithPath: drawn.identity.filePath), options: .metadataOnly))?.dataSet
+                let extractedMeasurements = SharedClinicalSRGenerator.anatomicalMeasurements(
+                    from: [drawn.annotation],
+                    sourceDataSet: fileDS ?? ds,
+                    defaultImageReference: imgRef,
+                    presentationStateReference: prByImage[drawn.identity.sopInstanceUID]?.ref,
+                    imageWidth: max(1, drawn.identity.columns),
+                    imageHeight: max(1, drawn.identity.rows)
+                )
+                if !extractedMeasurements.isEmpty {
+                    allAnatomicalMeasurements.append(contentsOf: extractedMeasurements)
+                } else {
+                    var copy = drawn.annotation
+                    copy.referencedSOPClassUID = drawn.identity.sopClassUID
+                    copy.referencedSOPInstanceUID = drawn.identity.sopInstanceUID
+                    nonMeasurementAnnotations.append(copy)
                 }
             }
+        }
+
+        let groups = SharedClinicalSRGenerator.buildMeasurementGroups(
+            from: allAnatomicalMeasurements,
+            nonMeasurementAnnotations: nonMeasurementAnnotations,
+            defaultImageReference: primaryImageRef,
+            imageWidth: max(1, imageColumns),
+            imageHeight: max(1, imageRows)
+        )
+        for group in groups {
+            builder = builder.addMeasurementGroup(group)
         }
 
         let narrativeSummary = [
@@ -1141,12 +1210,17 @@ extension ImageViewerViewModel {
             )
             let allOverlays = byFrame.sorted { $0.key < $1.key }.flatMap(\.value)
             let layers = PrintOverlayAnnotationGSPS.graphicLayers(for: allOverlays)
+            let fileDS = (identity.filePath == filePath)
+                ? file.dataSet
+                : (try? DICOMFile.read(from: URL(fileURLWithPath: identity.filePath), options: .metadataOnly))?.dataSet
+            let fileCalibration = fileDS.map { DICOMImageCalibration(from: $0, frameIndex: max(0, currentFrameIndex)) }
             let converted = DICOMAnnotationConverter.annotations(
                 from: gItems,
                 layers: layers,
                 imageWidth: width,
                 imageHeight: height,
-                targetCoordinateSpace: .pixel
+                targetCoordinateSpace: .pixel,
+                calibration: fileCalibration
             )
             for ann in converted {
                 results.append((identity, ann))

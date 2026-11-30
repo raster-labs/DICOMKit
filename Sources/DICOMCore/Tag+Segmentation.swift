@@ -79,6 +79,9 @@ extension Tag {
     /// Segmented Property Type Code Sequence (0062,000F)
     public static let segmentedPropertyTypeCodeSequence = Tag(group: 0x0062, element: 0x000F)
     
+    /// Segmented Property Type Modifier Code Sequence (0062,0011)
+    public static let segmentedPropertyTypeModifierCodeSequence = Tag(group: 0x0062, element: 0x0011)
+    
     /// Tracking ID (0062,0020)
     public static let trackingID = Tag(group: 0x0062, element: 0x0020)
     

@@ -632,14 +632,14 @@ struct SRBuilderHelpersTests {
         )
         let group = SRBuilderHelpers.buildMeasurementGroup(for: m)
         #expect(group.valueType == .container)
-        #expect(group.children.count == 4) // tracking ID + tracking UID + measurement + site
-        // TID 1501 rows 2, 3 (HAS OBS CONTEXT), CID 7470 Length NUM, row 6 Finding Site (HAS CONCEPT MOD, SCT).
+        #expect(group.children.count == 4) // tracking ID + tracking UID + site + measurement (TID 1501 row order)
+        // TID 1501 rows 2, 3 (HAS OBS CONTEXT), row 6 Finding Site (HAS CONCEPT MOD, SCT), row 10 CID 7470 Length NUM.
         #expect(group.children[0].relationshipType == .hasObsContext)
         #expect(group.children[1].valueType == .uidRef && group.children[1].conceptName?.codeValue == "112040")
-        #expect(group.children[2].conceptName?.codeValue == "410668003")
-        #expect(group.children[3].relationshipType == .hasConceptMod)
-        #expect(group.children[3].conceptName?.codingSchemeDesignator == "SCT")
-        #expect(group.children[3].conceptName?.codeValue == "363698007")
+        #expect(group.children[2].relationshipType == .hasConceptMod)
+        #expect(group.children[2].conceptName?.codingSchemeDesignator == "SCT")
+        #expect(group.children[2].conceptName?.codeValue == "363698007")
+        #expect(group.children[3].conceptName?.codeValue == "410668003")
     }
 
     // MARK: - Validation

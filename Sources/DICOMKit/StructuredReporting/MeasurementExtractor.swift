@@ -233,10 +233,22 @@ public struct MeasurementGroup: Sendable, Equatable, Hashable {
     /// The measurements in this group
     public let measurements: [Measurement]
     
-    /// Anatomical location where measurements were taken
+    /// Human-readable Tracking Identifier `(112039, DCM)`
+    public let trackingIdentifier: String?
+
+    /// Tracking Unique Identifier `(112040, DCM)`
+    public let trackingUID: String?
+
+    /// Anatomical location where measurements were taken (`Finding Site (363698007, SCT)`)
     public let anatomicalLocation: CodedConcept?
+
+    /// Laterality of the anatomical location (`Laterality (272741003, SCT)`)
+    public let laterality: CodedConcept?
+
+    /// Topographical modifier of the anatomical location (`Topographical modifier (106233006, SCT)`)
+    public let topographicalModifier: CodedConcept?
     
-    /// Finding to which these measurements relate
+    /// Finding to which these measurements relate (`Finding (121071, DCM)`)
     public let finding: CodedConcept?
     
     /// Reference to the source container
@@ -246,19 +258,31 @@ public struct MeasurementGroup: Sendable, Equatable, Hashable {
     /// - Parameters:
     ///   - conceptName: The concept describing this group
     ///   - measurements: The measurements in this group
+    ///   - trackingIdentifier: Optional human-readable tracking identifier
+    ///   - trackingUID: Optional tracking unique identifier
     ///   - anatomicalLocation: Optional anatomical location
+    ///   - laterality: Optional laterality modifier
+    ///   - topographicalModifier: Optional topographical modifier
     ///   - finding: Optional finding
     ///   - sourceContainer: Optional source container
     public init(
         conceptName: CodedConcept? = nil,
         measurements: [Measurement],
+        trackingIdentifier: String? = nil,
+        trackingUID: String? = nil,
         anatomicalLocation: CodedConcept? = nil,
+        laterality: CodedConcept? = nil,
+        topographicalModifier: CodedConcept? = nil,
         finding: CodedConcept? = nil,
         sourceContainer: ContainerContentItem? = nil
     ) {
         self.conceptName = conceptName
         self.measurements = measurements
+        self.trackingIdentifier = trackingIdentifier
+        self.trackingUID = trackingUID
         self.anatomicalLocation = anatomicalLocation
+        self.laterality = laterality
+        self.topographicalModifier = topographicalModifier
         self.finding = finding
         self.sourceContainer = sourceContainer
     }
@@ -803,9 +827,65 @@ public struct MeasurementExtractor: Sendable {
     public func extractMeasurementGroups(from document: SRDocument) -> [MeasurementGroup] {
         document.findMeasurementGroups().map { container in
             let measurements = container.findMeasurements().map { Measurement(from: $0) }
+            var trackingIdentifier: String? = nil
+            var trackingUID: String? = nil
+            var finding: CodedConcept? = nil
+            var anatomicalLocation: CodedConcept? = nil
+            var laterality: CodedConcept? = nil
+            var topographicalModifier: CodedConcept? = nil
+
+            for item in container.contentItems {
+                if let textItem = item.asText, textItem.conceptName?.codeValue == "112039" {
+                    trackingIdentifier = textItem.textValue
+                } else if let uidItem = item.asUIDRef, uidItem.conceptName?.codeValue == "112040" {
+                    trackingUID = uidItem.uidValue
+                } else if let codeItem = item.asCode {
+                    let codeVal = codeItem.conceptName?.codeValue
+                    if codeVal == "121071" {
+                        finding = codeItem.conceptCode
+                    } else if codeVal == "363698007" {
+                        anatomicalLocation = codeItem.conceptCode
+                        for child in codeItem.contentItems {
+                            if let childCode = child.asCode {
+                                if childCode.conceptName?.codeValue == "272741003" {
+                                    laterality = laterality ?? childCode.conceptCode
+                                } else if childCode.conceptName?.codeValue == "106233006" {
+                                    topographicalModifier = topographicalModifier ?? childCode.conceptCode
+                                }
+                            }
+                        }
+                    } else if codeVal == "272741003" {
+                        laterality = laterality ?? codeItem.conceptCode
+                    } else if codeVal == "106233006" {
+                        topographicalModifier = topographicalModifier ?? codeItem.conceptCode
+                    }
+                } else if let numItem = item.asNumeric {
+                    for child in numItem.contentItems {
+                        if let childCode = child.asCode, childCode.conceptName?.codeValue == "363698007" {
+                            anatomicalLocation = anatomicalLocation ?? childCode.conceptCode
+                            for nested in childCode.contentItems {
+                                if let nestedCode = nested.asCode {
+                                    if nestedCode.conceptName?.codeValue == "272741003" {
+                                        laterality = laterality ?? nestedCode.conceptCode
+                                    } else if nestedCode.conceptName?.codeValue == "106233006" {
+                                        topographicalModifier = topographicalModifier ?? nestedCode.conceptCode
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             return MeasurementGroup(
                 conceptName: container.conceptName,
                 measurements: measurements,
+                trackingIdentifier: trackingIdentifier,
+                trackingUID: trackingUID,
+                anatomicalLocation: anatomicalLocation,
+                laterality: laterality,
+                topographicalModifier: topographicalModifier,
+                finding: finding,
                 sourceContainer: container
             )
         }
@@ -925,11 +1005,38 @@ public struct MeasurementExtractor: Sendable {
     /// - Returns: Dictionary mapping concept to measurements
     /// - Note: This groups by concept name, not by anatomical location context.
     ///         Future versions may add support for SR tree traversal to find location context.
+    /// Groups measurements by their anatomical location (`Finding Site (363698007, SCT)`),
+    /// falling back to the measurement's concept name when no `Finding Site` child is present on the `NUM` item.
+    ///
+    /// - Parameter measurements: The measurements to group
+    /// - Returns: Dictionary mapping anatomical site (or measurement concept) to measurements
     public func groupByLocation(_ measurements: [Measurement]) -> [CodedConcept: [Measurement]] {
         var result: [CodedConcept: [Measurement]] = [:]
         for measurement in measurements {
-            if let concept = measurement.conceptName {
-                result[concept, default: []].append(measurement)
+            let siteConcept = measurement.sourceItem?.contentItems
+                .compactMap { $0.asCode }
+                .first { $0.conceptName?.codeValue == "363698007" }?
+                .conceptCode
+            if let key = siteConcept ?? measurement.conceptName {
+                result[key, default: []].append(measurement)
+            }
+        }
+        return result
+    }
+
+    /// Groups all measurements in an `SRDocument` by their anatomical `Finding Site (363698007, SCT)`
+    /// (resolved from either the enclosing TID 1501 `Measurement Group` or the TID 301 `NUM` child items).
+    public func groupByLocation(from document: SRDocument) -> [CodedConcept: [Measurement]] {
+        var result: [CodedConcept: [Measurement]] = [:]
+        for group in extractMeasurementGroups(from: document) {
+            for measurement in group.measurements {
+                let numSite = measurement.sourceItem?.contentItems
+                    .compactMap { $0.asCode }
+                    .first { $0.conceptName?.codeValue == "363698007" }?
+                    .conceptCode
+                if let key = group.anatomicalLocation ?? numSite ?? measurement.conceptName {
+                    result[key, default: []].append(measurement)
+                }
             }
         }
         return result

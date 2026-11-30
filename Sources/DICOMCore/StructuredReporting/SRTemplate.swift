@@ -1090,6 +1090,22 @@ public enum SRClinicalCatalog: Sendable {
     public static let findingSiteConcept = CodedConcept(
         codeValue: "363698007", scheme: .SCT, codeMeaning: "Finding Site"
     )
+    /// `(272741003, SCT, "Laterality")` — TID 1501 row 6a / TID 300 row 7 concept.
+    public static let lateralityConcept = CodedConcept(
+        codeValue: "272741003", scheme: .SCT, codeMeaning: "Laterality"
+    )
+    /// `(106233006, SCT, "Topographical modifier")` — TID 1501 row 6b / TID 300 row 8 concept.
+    public static let topographicalModifierConcept = CodedConcept(
+        codeValue: "106233006", scheme: .SCT, codeMeaning: "Topographical modifier"
+    )
+    /// `(C67447, NCIt, "Activity Session")` — TID 1501 row 4 concept.
+    public static let activitySessionConcept = CodedConcept(
+        codeValue: "C67447", scheme: .NCIt, codeMeaning: "Activity Session"
+    )
+    /// `(C2348792, UMLS, "Time Point")` — TID 1502 row 3 concept.
+    public static let timePointConcept = CodedConcept(
+        codeValue: "C2348792", scheme: .UMLS, codeMeaning: "Time Point"
+    )
     /// `(121200, DCM, "Illustration of ROI")` — CID 7003 / TID 1501 row 9c concept.
     public static let imageReferenceConcept =
         ContextGroup.diagnosticImagingReportPurposesOfReference.members[0]
@@ -1129,9 +1145,29 @@ public enum SRClinicalCatalog: Sendable {
     public static let ucumSquareMillimeter = CodedConcept(
         codeValue: "mm2", scheme: .UCUM, codeMeaning: "square millimeter"
     )
+    /// `(cm2, UCUM, "square centimeter")` (CID 7461).
+    public static let ucumSquareCentimeter = CodedConcept(
+        codeValue: "cm2", scheme: .UCUM, codeMeaning: "square centimeter"
+    )
+    /// `(mm3, UCUM, "cubic millimeter")` (CID 7462).
+    public static let ucumCubicMillimeter = CodedConcept(
+        codeValue: "mm3", scheme: .UCUM, codeMeaning: "cubic millimeter"
+    )
+    /// `(cm3, UCUM, "cubic centimeter")` (CID 7462).
+    public static let ucumCubicCentimeter = CodedConcept(
+        codeValue: "cm3", scheme: .UCUM, codeMeaning: "cubic centimeter"
+    )
     /// `(ml, UCUM, "milliliter")`.
     public static let ucumMilliliter = CodedConcept(
         codeValue: "ml", scheme: .UCUM, codeMeaning: "milliliter"
+    )
+    /// `(deg, UCUM, "degree")`.
+    public static let ucumDegree = CodedConcept(
+        codeValue: "deg", scheme: .UCUM, codeMeaning: "degree"
+    )
+    /// `({pixels}, UCUM, "pixels")`.
+    public static let ucumPixels = CodedConcept(
+        codeValue: "{pixels}", scheme: .UCUM, codeMeaning: "pixels"
     )
     /// `([hnsf'U], UCUM, "Hounsfield unit")` (CID 83).
     public static let ucumHounsfieldUnit = CodedConcept(
@@ -1185,10 +1221,34 @@ public enum SRClinicalCatalog: Sendable {
             quantityConcept: SNOMEDCode.area.concept
         ),
         MeasurementUnitDescriptor(
+            rawValue: "cm2",
+            displayName: "cm² (Area)",
+            ucumConcept: ucumSquareCentimeter,
+            quantityConcept: SNOMEDCode.area.concept
+        ),
+        MeasurementUnitDescriptor(
+            rawValue: "mm3",
+            displayName: "mm³ (Volume)",
+            ucumConcept: ucumCubicMillimeter,
+            quantityConcept: SNOMEDCode.volume.concept
+        ),
+        MeasurementUnitDescriptor(
+            rawValue: "cm3",
+            displayName: "cm³ (Volume)",
+            ucumConcept: ucumCubicCentimeter,
+            quantityConcept: SNOMEDCode.volume.concept
+        ),
+        MeasurementUnitDescriptor(
             rawValue: "ml",
             displayName: "mL (Volume)",
             ucumConcept: ucumMilliliter,
             quantityConcept: SNOMEDCode.volume.concept
+        ),
+        MeasurementUnitDescriptor(
+            rawValue: "deg",
+            displayName: "° (Angle)",
+            ucumConcept: ucumDegree,
+            quantityConcept: CodedConcept(codeValue: "364499001", scheme: .SCT, codeMeaning: "Angle")
         ),
         MeasurementUnitDescriptor(
             rawValue: "[hnsf'U]",
@@ -1198,19 +1258,499 @@ public enum SRClinicalCatalog: Sendable {
         ),
     ]
 
-    /// Returns the quantity `CodedConcept` (Length, Area, Volume, or Attenuation Coefficient) for a UCUM unit code.
+    /// Returns the quantity `CodedConcept` (Length, Area, Volume, Angle, or Attenuation Coefficient) for a UCUM unit code.
     public static func quantityConcept(forUCUMCode codeValue: String) -> CodedConcept {
         switch codeValue {
         case "mm2", "cm2", "um2":
             return SNOMEDCode.area.concept
-        case "mm3", "cm3", "dm3", "um3", "ml":
+        case "mm3", "cm3", "dm3", "um3", "ml", "l":
             return SNOMEDCode.volume.concept
+        case "deg", "rad":
+            return CodedConcept(codeValue: "364499001", scheme: .SCT, codeMeaning: "Angle")
         case "[hnsf'U]":
             return CodedConcept(codeValue: "112031", scheme: .DCM, codeMeaning: "Attenuation Coefficient")
         default:
             return SNOMEDCode.length.concept
         }
     }
+
+    // MARK: - Anatomical Sites, Lateralities, Findings, and Measurement Concepts (PS3.16 CID 244, CID 4031, CID 6103, CID 7470–7472)
+
+    /// Standard quantitative measurement concept descriptor (PS3.16 CID 7470 / CID 7471 / CID 7472 / CID 7469).
+    public struct MeasurementConceptDescriptor: Sendable, Equatable, Hashable, Identifiable {
+        public let rawValue: String
+        public let displayName: String
+        public let concept: CodedConcept
+        public let defaultUnit: CodedConcept
+
+        public var id: String { rawValue }
+
+        public init(
+            rawValue: String,
+            displayName: String,
+            concept: CodedConcept,
+            defaultUnit: CodedConcept
+        ) {
+            self.rawValue = rawValue
+            self.displayName = displayName
+            self.concept = concept
+            self.defaultUnit = defaultUnit
+        }
+    }
+
+    /// Standard quantitative measurement concepts offered for SR authoring.
+    public static let measurementConcepts: [MeasurementConceptDescriptor] = [
+        MeasurementConceptDescriptor(
+            rawValue: "LENGTH",
+            displayName: "Length",
+            concept: SNOMEDCode.length.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "DIAMETER",
+            displayName: "Diameter",
+            concept: SNOMEDCode.diameter.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "LONG_AXIS",
+            displayName: "Long Axis",
+            concept: SNOMEDCode.longAxis.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "SHORT_AXIS",
+            displayName: "Short Axis",
+            concept: SNOMEDCode.shortAxis.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "PERPENDICULAR_AXIS",
+            displayName: "Perpendicular Axis",
+            concept: SNOMEDCode.perpendicularAxis.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "WIDTH",
+            displayName: "Width",
+            concept: SNOMEDCode.width.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "DEPTH",
+            displayName: "Depth",
+            concept: CodedConcept(codeValue: "131187009", scheme: .SCT, codeMeaning: "Depth"),
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "CIRCUMFERENCE",
+            displayName: "Circumference",
+            concept: SNOMEDCode.circumference.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "PERIMETER",
+            displayName: "Perimeter",
+            concept: SNOMEDCode.perimeter.concept,
+            defaultUnit: ucumMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "AREA",
+            displayName: "Area",
+            concept: SNOMEDCode.area.concept,
+            defaultUnit: ucumSquareMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "VOLUME",
+            displayName: "Volume",
+            concept: SNOMEDCode.volume.concept,
+            defaultUnit: ucumCubicMillimeter
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "ANGLE",
+            displayName: "Angle",
+            concept: CodedConcept(codeValue: "364499001", scheme: .SCT, codeMeaning: "Angle"),
+            defaultUnit: ucumDegree
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "ATTENUATION",
+            displayName: "Attenuation Coefficient",
+            concept: CodedConcept(codeValue: "112031", scheme: .DCM, codeMeaning: "Attenuation Coefficient"),
+            defaultUnit: ucumHounsfieldUnit
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "MEAN",
+            displayName: "Mean",
+            concept: CodedConcept(codeValue: "373098007", scheme: .SCT, codeMeaning: "Mean"),
+            defaultUnit: ucumHounsfieldUnit
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "STANDARD_DEVIATION",
+            displayName: "Standard Deviation",
+            concept: CodedConcept(codeValue: "386136009", scheme: .SCT, codeMeaning: "Standard Deviation"),
+            defaultUnit: ucumHounsfieldUnit
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "MINIMUM",
+            displayName: "Minimum",
+            concept: CodedConcept(codeValue: "255605001", scheme: .SCT, codeMeaning: "Minimum"),
+            defaultUnit: ucumHounsfieldUnit
+        ),
+        MeasurementConceptDescriptor(
+            rawValue: "MAXIMUM",
+            displayName: "Maximum",
+            concept: CodedConcept(codeValue: "56851009", scheme: .SCT, codeMeaning: "Maximum"),
+            defaultUnit: ucumHounsfieldUnit
+        ),
+    ]
+
+    /// Standard anatomical Finding Site descriptor (PS3.16 CID 4 / CID 4031 / CID 7151).
+    public struct AnatomicSiteDescriptor: Sendable, Equatable, Hashable, Identifiable {
+        public let rawValue: String
+        public let displayName: String
+        public let concept: CodedConcept
+        /// Whether this anatomical structure is a paired or bilateral structure that can take a `Laterality` modifier.
+        public let isPairedOrBilateral: Bool
+
+        public var id: String { rawValue }
+
+        public init(
+            rawValue: String,
+            displayName: String,
+            concept: CodedConcept,
+            isPairedOrBilateral: Bool
+        ) {
+            self.rawValue = rawValue
+            self.displayName = displayName
+            self.concept = concept
+            self.isPairedOrBilateral = isPairedOrBilateral
+        }
+    }
+
+    /// Standard anatomical sites for `Finding Site (363698007, SCT)`.
+    public static let anatomicSites: [AnatomicSiteDescriptor] = [
+        AnatomicSiteDescriptor(rawValue: "KIDNEY", displayName: "Kidney", concept: SNOMEDCode.kidney.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "LIVER", displayName: "Liver", concept: SNOMEDCode.liver.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "AORTA", displayName: "Aorta", concept: SNOMEDCode.aorta.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "SPLEEN", displayName: "Spleen", concept: SNOMEDCode.spleen.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "PANCREAS", displayName: "Pancreas", concept: SNOMEDCode.pancreas.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "GALLBLADDER", displayName: "Gallbladder", concept: CodedConcept(codeValue: "28231008", scheme: .SCT, codeMeaning: "Gallbladder"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "ADRENAL_GLAND", displayName: "Adrenal gland", concept: CodedConcept(codeValue: "23451007", scheme: .SCT, codeMeaning: "Adrenal gland"), isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "LUNG", displayName: "Lung", concept: SNOMEDCode.lung.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "HEART", displayName: "Heart", concept: SNOMEDCode.heart.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "MEDIASTINUM", displayName: "Mediastinum", concept: CodedConcept(codeValue: "72410000", scheme: .SCT, codeMeaning: "Mediastinum"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "THYROID", displayName: "Thyroid gland", concept: SNOMEDCode.thyroidGland.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "BREAST", displayName: "Breast", concept: SNOMEDCode.breast.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "BRAIN", displayName: "Brain", concept: SNOMEDCode.brain.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "PROSTATE", displayName: "Prostate", concept: SNOMEDCode.prostate.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "UTERUS", displayName: "Uterus", concept: SNOMEDCode.uterus.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "OVARY", displayName: "Ovary", concept: SNOMEDCode.ovary.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "BLADDER", displayName: "Bladder", concept: SNOMEDCode.bladder.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "COLON", displayName: "Colon", concept: SNOMEDCode.colon.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "STOMACH", displayName: "Stomach", concept: SNOMEDCode.stomach.concept, isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "ESOPHAGUS", displayName: "Esophagus", concept: CodedConcept(codeValue: "32849002", scheme: .SCT, codeMeaning: "Esophagus"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "TRACHEA", displayName: "Trachea", concept: CodedConcept(codeValue: "44567001", scheme: .SCT, codeMeaning: "Trachea"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "BRONCHUS", displayName: "Bronchus", concept: CodedConcept(codeValue: "955009", scheme: .SCT, codeMeaning: "Bronchus"), isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "CERVICAL_SPINE", displayName: "Cervical spine", concept: CodedConcept(codeValue: "122494005", scheme: .SCT, codeMeaning: "Cervical spine"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "THORACIC_SPINE", displayName: "Thoracic spine", concept: CodedConcept(codeValue: "122495006", scheme: .SCT, codeMeaning: "Thoracic spine"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "LUMBAR_SPINE", displayName: "Lumbar spine", concept: CodedConcept(codeValue: "122496007", scheme: .SCT, codeMeaning: "Lumbar spine"), isPairedOrBilateral: false),
+        AnatomicSiteDescriptor(rawValue: "FEMUR", displayName: "Femur", concept: SNOMEDCode.femur.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "HUMERUS", displayName: "Humerus", concept: SNOMEDCode.humerus.concept, isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "KNEE", displayName: "Knee", concept: CodedConcept(codeValue: "72696002", scheme: .SCT, codeMeaning: "Knee region structure"), isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "HIP", displayName: "Hip", concept: CodedConcept(codeValue: "29836001", scheme: .SCT, codeMeaning: "Hip region structure"), isPairedOrBilateral: true),
+        AnatomicSiteDescriptor(rawValue: "SHOULDER", displayName: "Shoulder", concept: CodedConcept(codeValue: "16982005", scheme: .SCT, codeMeaning: "Shoulder region structure"), isPairedOrBilateral: true),
+    ]
+
+    /// Returns whether the given `Finding Site` concept represents a paired or bilateral anatomical structure.
+    public static func isPairedAnatomicSite(_ concept: CodedConcept) -> Bool {
+        if let site = anatomicSites.first(where: { $0.concept.codeValue == concept.codeValue }) {
+            return site.isPairedOrBilateral
+        }
+        let lower = concept.codeMeaning.lowercased()
+        let unpairedKeywords = ["liver", "aorta", "spleen", "pancreas", "gallbladder", "heart", "mediastinum", "prostate", "uterus", "bladder", "colon", "stomach", "esophagus", "trachea", "spine"]
+        if unpairedKeywords.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        return true
+    }
+
+    /// Standard laterality descriptor (PS3.16 CID 244 Laterality).
+    public struct LateralityDescriptor: Sendable, Equatable, Hashable, Identifiable {
+        public let rawValue: String
+        public let displayName: String
+        public let dicomCodeString: String
+        public let concept: CodedConcept
+
+        public var id: String { rawValue }
+
+        public init(
+            rawValue: String,
+            displayName: String,
+            dicomCodeString: String,
+            concept: CodedConcept
+        ) {
+            self.rawValue = rawValue
+            self.displayName = displayName
+            self.dicomCodeString = dicomCodeString
+            self.concept = concept
+        }
+    }
+
+    /// Standard laterality modifiers from PS3.16 CID 244.
+    public static let lateralities: [LateralityDescriptor] = [
+        LateralityDescriptor(rawValue: "LEFT", displayName: "Left", dicomCodeString: "L", concept: SNOMEDCode.left.concept),
+        LateralityDescriptor(rawValue: "RIGHT", displayName: "Right", dicomCodeString: "R", concept: SNOMEDCode.right.concept),
+        LateralityDescriptor(rawValue: "BILATERAL", displayName: "Bilateral", dicomCodeString: "B", concept: SNOMEDCode.bilateral.concept),
+        LateralityDescriptor(rawValue: "UNILATERAL", displayName: "Unilateral", dicomCodeString: "U", concept: SNOMEDCode.unilateral.concept),
+        LateralityDescriptor(rawValue: "MIDLINE", displayName: "Midline", dicomCodeString: "M", concept: SNOMEDCode.midline.concept),
+    ]
+
+    /// Maps a DICOM `CS` laterality string (`"L"`, `"R"`, `"B"`, `"U"`, `"LEFT"`, `"RIGHT"`) to a PS3.16 CID 244 `CodedConcept`.
+    public static func lateralityConcept(forCodeString codeString: String) -> CodedConcept? {
+        let trimmed = codeString.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch trimmed {
+        case "L", "LEFT", "7771000":
+            return SNOMEDCode.left.concept
+        case "R", "RIGHT", "24028007":
+            return SNOMEDCode.right.concept
+        case "B", "BILATERAL", "BOTH", "51440002":
+            return SNOMEDCode.bilateral.concept
+        case "U", "UNILATERAL", "66459002":
+            return SNOMEDCode.unilateral.concept
+        case "M", "MIDLINE", "260528009":
+            return SNOMEDCode.midline.concept
+        default:
+            return nil
+        }
+    }
+
+    /// Normalizes a pre-coordinated anatomical `CodedConcept` (such as `(18639004, SCT, "Left kidney")`
+    /// or `(9846003, SCT, "Right kidney")`) into a post-coordinated `(findingSite, laterality)` pair
+    /// as recommended by TID 1501 Row 6 (`Finding Site`) + Row 6a (`Laterality`).
+    public static func decomposeAnatomicConcept(
+        _ concept: CodedConcept,
+        modifier: CodedConcept? = nil
+    ) -> (findingSite: CodedConcept, laterality: CodedConcept?) {
+        if let mod = modifier {
+            if mod.codeValue == SNOMEDCode.left.conceptId || mod.codeValue == SNOMEDCode.right.conceptId ||
+               mod.codeValue == SNOMEDCode.bilateral.conceptId || mod.codeValue == SNOMEDCode.unilateral.conceptId {
+                return (concept, mod)
+            }
+        }
+        switch concept.codeValue {
+        case SNOMEDCode.leftKidney.conceptId, "RID171":
+            return (SNOMEDCode.kidney.concept, SNOMEDCode.left.concept)
+        case SNOMEDCode.rightKidney.conceptId, "RID170":
+            return (SNOMEDCode.kidney.concept, SNOMEDCode.right.concept)
+        case SNOMEDCode.leftLung.conceptId, "RID59":
+            return (SNOMEDCode.lung.concept, SNOMEDCode.left.concept)
+        case SNOMEDCode.rightLung.conceptId, "RID58":
+            return (SNOMEDCode.lung.concept, SNOMEDCode.right.concept)
+        case SNOMEDCode.leftBreast.conceptId:
+            return (SNOMEDCode.breast.concept, SNOMEDCode.left.concept)
+        case SNOMEDCode.rightBreast.conceptId:
+            return (SNOMEDCode.breast.concept, SNOMEDCode.right.concept)
+        default:
+            let lower = concept.codeMeaning.lowercased()
+            if lower.hasPrefix("left ") {
+                let baseName = String(concept.codeMeaning.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if let match = anatomicSites.first(where: { $0.displayName.lowercased() == baseName.lowercased() }) {
+                    return (match.concept, SNOMEDCode.left.concept)
+                }
+            } else if lower.hasPrefix("right ") {
+                let baseName = String(concept.codeMeaning.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                if let match = anatomicSites.first(where: { $0.displayName.lowercased() == baseName.lowercased() }) {
+                    return (match.concept, SNOMEDCode.right.concept)
+                }
+            }
+            return (concept, nil)
+        }
+    }
+
+    /// Standard clinical finding type descriptor (`Finding (121071, DCM)` value).
+    public struct FindingDescriptor: Sendable, Equatable, Hashable, Identifiable {
+        public let rawValue: String
+        public let displayName: String
+        public let concept: CodedConcept
+
+        public var id: String { rawValue }
+
+        public init(rawValue: String, displayName: String, concept: CodedConcept) {
+            self.rawValue = rawValue
+            self.displayName = displayName
+            self.concept = concept
+        }
+    }
+
+    /// Common clinical finding values for TID 1501 Row 7 (`Finding (121071, DCM)`).
+    public static let findingTypes: [FindingDescriptor] = [
+        FindingDescriptor(rawValue: "LESION", displayName: "Lesion", concept: SNOMEDCode.lesion.concept),
+        FindingDescriptor(rawValue: "MASS", displayName: "Mass", concept: SNOMEDCode.mass.concept),
+        FindingDescriptor(rawValue: "NODULE", displayName: "Nodule", concept: SNOMEDCode.nodule.concept),
+        FindingDescriptor(rawValue: "CYST", displayName: "Cyst", concept: SNOMEDCode.cyst.concept),
+        FindingDescriptor(rawValue: "NEOPLASM", displayName: "Neoplasm", concept: SNOMEDCode.neoplasm.concept),
+        FindingDescriptor(rawValue: "CALCIFICATION", displayName: "Calcification", concept: SNOMEDCode.calcification.concept),
+        FindingDescriptor(rawValue: "HEMORRHAGE", displayName: "Hemorrhage", concept: SNOMEDCode.hemorrhage.concept),
+        FindingDescriptor(rawValue: "INFILTRATE", displayName: "Infiltrate", concept: CodedConcept(codeValue: "47351003", scheme: .SCT, codeMeaning: "Infiltrate")),
+        FindingDescriptor(rawValue: "STENOSIS", displayName: "Stenosis", concept: SNOMEDCode.stenosis.concept),
+        FindingDescriptor(rawValue: "DILATION", displayName: "Dilation", concept: SNOMEDCode.dilation.concept),
+    ]
+
+    /// One-click anatomical measurement preset combining `Tracking Identifier`, `Measurement Concept`,
+    /// `Finding Site`, optional `Laterality`, optional `Finding`, and default UCUM unit.
+    public struct AnatomicalMeasurementPreset: Sendable, Equatable, Hashable, Identifiable {
+        public let rawValue: String
+        public let displayName: String
+        public let trackingIdentifier: String
+        public let measurementConcept: CodedConcept
+        public let defaultUnit: CodedConcept
+        public let findingSite: CodedConcept
+        public let laterality: CodedConcept?
+        public let finding: CodedConcept?
+
+        public var id: String { rawValue }
+
+        public init(
+            rawValue: String,
+            displayName: String,
+            trackingIdentifier: String,
+            measurementConcept: CodedConcept,
+            defaultUnit: CodedConcept,
+            findingSite: CodedConcept,
+            laterality: CodedConcept? = nil,
+            finding: CodedConcept? = nil
+        ) {
+            self.rawValue = rawValue
+            self.displayName = displayName
+            self.trackingIdentifier = trackingIdentifier
+            self.measurementConcept = measurementConcept
+            self.defaultUnit = defaultUnit
+            self.findingSite = findingSite
+            self.laterality = laterality
+            self.finding = finding
+        }
+    }
+
+    /// Standard anatomical measurement presets for radiology workflows.
+    public static let anatomicalMeasurementPresets: [AnatomicalMeasurementPreset] = [
+        AnatomicalMeasurementPreset(
+            rawValue: "LEFT_KIDNEY_LENGTH",
+            displayName: "Left Kidney Length",
+            trackingIdentifier: "Left Kidney",
+            measurementConcept: SNOMEDCode.length.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.kidney.concept,
+            laterality: SNOMEDCode.left.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "RIGHT_KIDNEY_LENGTH",
+            displayName: "Right Kidney Length",
+            trackingIdentifier: "Right Kidney",
+            measurementConcept: SNOMEDCode.length.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.kidney.concept,
+            laterality: SNOMEDCode.right.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "LEFT_KIDNEY_WIDTH",
+            displayName: "Left Kidney Width",
+            trackingIdentifier: "Left Kidney",
+            measurementConcept: SNOMEDCode.width.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.kidney.concept,
+            laterality: SNOMEDCode.left.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "RIGHT_KIDNEY_WIDTH",
+            displayName: "Right Kidney Width",
+            trackingIdentifier: "Right Kidney",
+            measurementConcept: SNOMEDCode.width.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.kidney.concept,
+            laterality: SNOMEDCode.right.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "LEFT_KIDNEY_VOLUME",
+            displayName: "Left Kidney Volume",
+            trackingIdentifier: "Left Kidney",
+            measurementConcept: SNOMEDCode.volume.concept,
+            defaultUnit: ucumMilliliter,
+            findingSite: SNOMEDCode.kidney.concept,
+            laterality: SNOMEDCode.left.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "RIGHT_KIDNEY_VOLUME",
+            displayName: "Right Kidney Volume",
+            trackingIdentifier: "Right Kidney",
+            measurementConcept: SNOMEDCode.volume.concept,
+            defaultUnit: ucumMilliliter,
+            findingSite: SNOMEDCode.kidney.concept,
+            laterality: SNOMEDCode.right.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "LIVER_LESION_DIAMETER",
+            displayName: "Liver Lesion Diameter",
+            trackingIdentifier: "Liver Lesion",
+            measurementConcept: SNOMEDCode.diameter.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.liver.concept,
+            finding: SNOMEDCode.lesion.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "LIVER_LESION_LONG_AXIS",
+            displayName: "Liver Lesion Long Axis",
+            trackingIdentifier: "Liver Lesion",
+            measurementConcept: SNOMEDCode.longAxis.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.liver.concept,
+            finding: SNOMEDCode.lesion.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "LIVER_LESION_SHORT_AXIS",
+            displayName: "Liver Lesion Short Axis",
+            trackingIdentifier: "Liver Lesion",
+            measurementConcept: SNOMEDCode.shortAxis.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.liver.concept,
+            finding: SNOMEDCode.lesion.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "AORTIC_DIAMETER",
+            displayName: "Aortic Diameter",
+            trackingIdentifier: "Aorta",
+            measurementConcept: SNOMEDCode.diameter.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.aorta.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "SPLEEN_LENGTH",
+            displayName: "Spleen Length",
+            trackingIdentifier: "Spleen",
+            measurementConcept: SNOMEDCode.length.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.spleen.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "LEFT_LUNG_NODULE_LONG_AXIS",
+            displayName: "Left Lung Nodule Long Axis",
+            trackingIdentifier: "Left Lung Nodule",
+            measurementConcept: SNOMEDCode.longAxis.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.lung.concept,
+            laterality: SNOMEDCode.left.concept,
+            finding: SNOMEDCode.nodule.concept
+        ),
+        AnatomicalMeasurementPreset(
+            rawValue: "RIGHT_LUNG_NODULE_LONG_AXIS",
+            displayName: "Right Lung Nodule Long Axis",
+            trackingIdentifier: "Right Lung Nodule",
+            measurementConcept: SNOMEDCode.longAxis.concept,
+            defaultUnit: ucumMillimeter,
+            findingSite: SNOMEDCode.lung.concept,
+            laterality: SNOMEDCode.right.concept,
+            finding: SNOMEDCode.nodule.concept
+        ),
+    ]
 
     // MARK: - Section Headings (CID 7001 + Fallback)
 

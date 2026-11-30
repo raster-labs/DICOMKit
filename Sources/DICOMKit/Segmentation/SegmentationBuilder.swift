@@ -366,6 +366,11 @@ public final class SegmentationBuilder {
         mask: [UInt8],
         category: CodedConcept? = nil,
         type: CodedConcept? = nil,
+        typeModifier: CodedConcept? = nil,
+        anatomicRegion: CodedConcept? = nil,
+        anatomicRegionModifier: CodedConcept? = nil,
+        trackingID: String? = nil,
+        trackingUID: String? = nil,
         color: (r: UInt8, g: UInt8, b: UInt8)? = nil,
         algorithmType: SegmentAlgorithmType? = nil,
         algorithmName: String? = nil
@@ -406,11 +411,12 @@ public final class SegmentationBuilder {
             segmentAlgorithmName: algorithmName,
             category: category,
             type: type,
-            anatomicRegion: nil,
-            anatomicRegionModifier: nil,
+            typeModifier: typeModifier,
+            anatomicRegion: anatomicRegion,
+            anatomicRegionModifier: anatomicRegionModifier,
             recommendedDisplayCIELabValue: cieLabColor,
-            trackingID: nil,
-            trackingUID: nil
+            trackingID: trackingID,
+            trackingUID: trackingUID
         )
         
         // Pack binary mask
@@ -1444,12 +1450,21 @@ extension Segmentation {
             elements.append(codeSequence(tag: .segmentedPropertyCategoryCodeSequence, category))
         }
         if let type = segment.type {
-            elements.append(codeSequence(tag: .segmentedPropertyTypeCodeSequence, type))
+            elements.append(codeSequence(
+                tag: .segmentedPropertyTypeCodeSequence,
+                type,
+                nestedModifierTag: .segmentedPropertyTypeModifierCodeSequence,
+                nestedModifier: segment.typeModifier
+            ))
         }
         if let region = segment.anatomicRegion {
-            elements.append(codeSequence(tag: .anatomicRegionSequence, region))
-        }
-        if let modifier = segment.anatomicRegionModifier {
+            elements.append(codeSequence(
+                tag: .anatomicRegionSequence,
+                region,
+                nestedModifierTag: .anatomicRegionModifierSequence,
+                nestedModifier: segment.anatomicRegionModifier
+            ))
+        } else if let modifier = segment.anatomicRegionModifier {
             elements.append(codeSequence(tag: .anatomicRegionModifierSequence, modifier))
         }
         if cieLabAllowed, let color = segment.recommendedDisplayCIELabValue {
@@ -1501,8 +1516,14 @@ extension Segmentation {
         }
     }
 
-    /// Code Sequence Macro Item (Table 8.8-1) wrapped in a single-Item sequence element
-    private static func codeSequence(tag: Tag, _ concept: CodedConcept) -> DataElement {
+    /// Code Sequence Macro Item (Table 8.8-1) wrapped in a single-Item sequence element,
+    /// optionally nesting a modifier Code Sequence (e.g. (0062,0011) or (0008,2220)) inside the item.
+    private static func codeSequence(
+        tag: Tag,
+        _ concept: CodedConcept,
+        nestedModifierTag: Tag? = nil,
+        nestedModifier: CodedConcept? = nil
+    ) -> DataElement {
         var elements: [DataElement] = [
             DataElement.string(tag: .codeValue, vr: .SH, value: concept.codeValue),
             DataElement.string(tag: .codingSchemeDesignator, vr: .SH, value: concept.codingSchemeDesignator),
@@ -1510,6 +1531,9 @@ extension Segmentation {
         ]
         if let version = concept.codingSchemeVersion {
             elements.append(DataElement.string(tag: .codingSchemeVersion, vr: .SH, value: version))
+        }
+        if let modTag = nestedModifierTag, let modConcept = nestedModifier {
+            elements.append(codeSequence(tag: modTag, modConcept))
         }
         return sequenceElement(tag: tag, items: [SequenceItem(elements: elements)])
     }

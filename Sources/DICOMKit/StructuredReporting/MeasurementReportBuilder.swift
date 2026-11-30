@@ -452,24 +452,41 @@ public struct MeasurementReportBuilder: Sendable {
     /// - Parameters:
     ///   - trackingIdentifier: The human-readable tracking identifier for this group
     ///   - trackingUID: The unique identifier for tracking across studies (generated if not provided)
+    ///   - activitySession: Optional Activity Session (TID 1501 row 1b)
+    ///   - timePoint: Optional Time Point (TID 1501 row 4 / TID 1502 row 3)
+    ///   - finding: Optional Finding code (TID 1501 row 3b)
+    ///   - findingSite: Optional Finding Site code (TID 1501 row 6)
+    ///   - laterality: Optional Laterality modifier nested under Finding Site (TID 1501 row 7)
+    ///   - topographicalModifier: Optional Topographical modifier nested under Finding Site (TID 1501 row 8)
+    ///   - algorithmIdentification: Optional Algorithm Identification (TID 1501 row 9b / TID 4019)
     ///   - builder: A closure that configures the measurement group
     /// - Returns: Updated builder
     public func addMeasurementGroup(
         trackingIdentifier: String,
         trackingUID: String? = nil,
+        activitySession: String? = nil,
+        timePoint: String? = nil,
         finding: CodedConcept? = nil,
         findingSite: CodedConcept? = nil,
+        laterality: CodedConcept? = nil,
+        topographicalModifier: CodedConcept? = nil,
+        algorithmIdentification: CADAlgorithmIdentification? = nil,
         @MeasurementGroupContentBuilder builder: () -> [MeasurementGroupContent]
     ) -> MeasurementReportBuilder {
         var copy = self
         let contents = builder()
-        let group = MeasurementGroupData(
+        var group = MeasurementGroupData(
             trackingIdentifier: trackingIdentifier,
             trackingUID: trackingUID ?? UIDGenerator.generateUID().value,
+            activitySession: activitySession,
+            timePoint: timePoint,
             finding: finding,
             findingSite: findingSite,
+            laterality: laterality,
+            topographicalModifier: topographicalModifier,
             contents: contents
         )
+        group.algorithmIdentification = algorithmIdentification
         copy.measurementGroups.append(group)
         return copy
     }
@@ -1592,6 +1609,137 @@ public enum MeasurementGroupContentHelper {
             ),
             value: value,
             units: UCUMUnit.cubicMillimeter.concept
+        )
+    }
+
+    /// Creates a diameter measurement in millimeters
+    /// - Parameter value: The measurement value in millimeters
+    /// - Returns: Measurement group content
+    public static func diameterMM(value: Double) -> MeasurementGroupContent {
+        .measurement(
+            conceptName: SNOMEDCode.diameter.concept,
+            value: value,
+            units: UCUMUnit.millimeter.concept
+        )
+    }
+
+    /// Creates a width measurement in millimeters
+    /// - Parameter value: The measurement value in millimeters
+    /// - Returns: Measurement group content
+    public static func widthMM(value: Double) -> MeasurementGroupContent {
+        .measurement(
+            conceptName: SNOMEDCode.width.concept,
+            value: value,
+            units: UCUMUnit.millimeter.concept
+        )
+    }
+
+    /// Creates a depth measurement in millimeters
+    /// - Parameter value: The measurement value in millimeters
+    /// - Returns: Measurement group content
+    public static func depthMM(value: Double) -> MeasurementGroupContent {
+        .measurement(
+            conceptName: CodedConcept(
+                codeValue: "131187009",
+                codingSchemeDesignator: "SCT",
+                codeMeaning: "Depth"
+            ),
+            value: value,
+            units: UCUMUnit.millimeter.concept
+        )
+    }
+
+    /// Creates a volume measurement in cubic centimeters
+    /// - Parameter value: The measurement value in cm³
+    /// - Returns: Measurement group content
+    public static func volumeCM3(value: Double) -> MeasurementGroupContent {
+        .measurement(
+            conceptName: SNOMEDCode.volume.concept,
+            value: value,
+            units: UCUMUnit.cubicCentimeter.concept
+        )
+    }
+
+    /// Creates a volume measurement in milliliters
+    /// - Parameter value: The measurement value in mL
+    /// - Returns: Measurement group content
+    public static func volumeML(value: Double) -> MeasurementGroupContent {
+        .measurement(
+            conceptName: SNOMEDCode.volume.concept,
+            value: value,
+            units: UCUMUnit.milliliter.concept
+        )
+    }
+
+    /// Creates an angle measurement in degrees
+    /// - Parameter value: The measurement value in degrees
+    /// - Returns: Measurement group content
+    public static func angleDegrees(value: Double) -> MeasurementGroupContent {
+        .measurement(
+            conceptName: CodedConcept(
+                codeValue: "364499001",
+                codingSchemeDesignator: "SCT",
+                codeMeaning: "Angle"
+            ),
+            value: value,
+            units: SRClinicalCatalog.ucumDegree
+        )
+    }
+
+    /// Creates a TID 300/301/320 measurement inferred from 2D spatial coordinates on a source image.
+    public static func measurementWithCoordinates(
+        conceptName: CodedConcept,
+        value: Double,
+        units: CodedConcept,
+        graphicType: GraphicType,
+        graphicData: [Float],
+        sourceImage: ImageReference,
+        purpose: CodedConcept? = CodedConcept(codeValue: "121112", scheme: .DCM, codeMeaning: "Source of Measurement")
+    ) -> MeasurementGroupContent {
+        .measurementWithContent(
+            conceptName: conceptName,
+            value: value,
+            units: units,
+            content: MeasurementContent(
+                sources: [
+                    .spatialCoordinates(
+                        purpose: purpose,
+                        graphicType: graphicType,
+                        graphicData: graphicData,
+                        sourceImage: sourceImage
+                    )
+                ]
+            )
+        )
+    }
+
+    /// Creates a TID 300/301/320 measurement inferred from a DICOM Segmentation segment or segmentation frame.
+    public static func measurementWithSegment(
+        conceptName: CodedConcept,
+        value: Double,
+        units: CodedConcept,
+        segmentationSOPClassUID: String = "1.2.840.10008.5.1.4.1.1.66.4",
+        segmentationSOPInstanceUID: String,
+        segmentNumber: Int,
+        frameNumbers: [Int]? = nil
+    ) -> MeasurementGroupContent {
+        let segRef = ImageReference(
+            sopReference: ReferencedSOP(sopClassUID: segmentationSOPClassUID, sopInstanceUID: segmentationSOPInstanceUID),
+            frameNumbers: frameNumbers,
+            segmentNumbers: [segmentNumber]
+        )
+        let purpose = frameNumbers != nil
+            ? CodedConcept(codeValue: "121214", scheme: .DCM, codeMeaning: "Referenced Segmentation Frame")
+            : CodedConcept(codeValue: "121191", scheme: .DCM, codeMeaning: "Referenced Segment")
+        return .measurementWithContent(
+            conceptName: conceptName,
+            value: value,
+            units: units,
+            content: MeasurementContent(
+                sources: [
+                    .image(purpose: purpose, image: segRef)
+                ]
+            )
         )
     }
     

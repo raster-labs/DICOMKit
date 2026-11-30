@@ -1422,6 +1422,10 @@ public struct PresentationStateStore: Sendable {
                 patient.studyInstanceUID = studyInstanceUID
             }
 
+            let sourceImageDS = Self.siblingStudyDataSet(in: destination, studyInstanceUID: patient.studyInstanceUID)
+            let resolvedCalibration = sourceImageDS.map { DICOMImageCalibration(from: $0) }
+            let resolvedImagePlane = sourceImageDS.flatMap { DICOMImagePlane(from: $0) }
+
             // Combine native PR GraphicAnnotationSequence items with any sidecar-only drawings
             var resolvedAnnotations = loaded.annotations
             if resolvedAnnotations.isEmpty && !stored.annotationsByFrame.isEmpty {
@@ -1438,7 +1442,8 @@ public struct PresentationStateStore: Sendable {
                         layers: stored.state.graphicLayers,
                         imageWidth: max(1, imageWidth),
                         imageHeight: max(1, imageHeight),
-                        targetCoordinateSpace: .pixel
+                        targetCoordinateSpace: .pixel,
+                        calibration: resolvedCalibration
                     )
                 }
             }
@@ -1472,6 +1477,8 @@ public struct PresentationStateStore: Sendable {
                 patient: patient,
                 imageWidth: max(1, imageWidth),
                 imageHeight: max(1, imageHeight),
+                calibration: resolvedCalibration,
+                imagePlane: resolvedImagePlane,
                 seriesInstanceUID: srSeriesUID,
                 presentationStateSeriesUID: prSeriesUID,
                 seriesNumber: Self.structuredReportSeriesNumber

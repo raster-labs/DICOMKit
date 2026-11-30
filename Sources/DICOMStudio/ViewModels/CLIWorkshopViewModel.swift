@@ -6818,6 +6818,8 @@ case "dicom-study":
         let calledAET = paramValue("called-aet").isEmpty ? "ANY-SCP" : paramValue("called-aet")
         let timeoutStr = paramValue("timeout")
         let count = Int(paramValue("count")) ?? 1
+        let sopClassStr = paramValue("sop-class")
+        let transferSyntaxStr = paramValue("transfer-syntax")
         let showStats = paramValue("stats") == "true"
         let diagnose = paramValue("diagnose") == "true"
         let verbose = paramValue("verbose") == "true"
@@ -6833,6 +6835,17 @@ case "dicom-study":
         // dicom-echo: ValidationError("Count must be greater than 0"), exit 64 — not silently clamped.
         guard count > 0 else {
             refuse("Count must be greater than 0", exitCode: 64)
+            return
+        }
+
+        let probe: PresentationContextProbe?
+        do {
+            probe = try PresentationContextProbe.resolve(
+                sopClass: sopClassStr.isEmpty ? nil : sopClassStr,
+                transferSyntax: transferSyntaxStr.isEmpty ? nil : transferSyntaxStr
+            )
+        } catch {
+            refuse(error.localizedDescription, exitCode: 64)
             return
         }
 
@@ -6852,25 +6865,30 @@ case "dicom-study":
             appendConsoleOutput(NetworkConsole.echoHeader(
                 host: host, port: port,
                 callingAE: callingAET, calledAE: calledAET,
-                timeout: Int(timeout), count: count))
+                timeout: Int(timeout), count: count,
+                probe: probe))
         }
 
         if diagnose {
             await runEchoDiagnostics(host: host, port: port,
-                                     callingAET: callingAET, calledAET: calledAET, timeout: timeout)
+                                     callingAET: callingAET, calledAET: calledAET,
+                                     timeout: timeout, probe: probe)
             return
         }
 
         var results: [VerificationResult] = []
         var successCount = 0
         var failureCount = 0
+        var deferredProbeResult: PresentationContextProbeResult?
 
         for i in 1...count {
             if verbose && count > 1 { appendConsoleOutput(NetworkConsole.echoProgress(index: i, total: count)) }
             do {
                 let result = try await DICOMVerificationService.echo(
                     host: host, port: port,
-                    callingAE: callingAET, calledAE: calledAET, timeout: timeout)
+                    callingAE: callingAET, calledAE: calledAET,
+                    timeout: timeout,
+                    probe: i == 1 ? probe : nil)
                 results.append(result)
                 if result.success {
                     successCount += 1
@@ -6879,7 +6897,13 @@ case "dicom-study":
                     if verbose || count == 1 {
                         appendConsoleOutput(NetworkConsole.echoSuccess(
                             remoteAE: result.remoteAETitle, status: result.status, rtt: result.roundTripTime))
+                        if let probeResult = result.probeResult {
+                            appendConsoleOutput(NetworkConsole.echoProbeResult(probeResult))
+                        }
                     } else {
+                        if let probeResult = result.probeResult {
+                            deferredProbeResult = probeResult
+                        }
                         appendConsoleOutput(NetworkConsole.echoProgressDot())   // progress dot per echo, mirrors the CLI
                     }
                 } else {
@@ -6898,7 +6922,12 @@ case "dicom-study":
             if i < count { try? await Task.sleep(nanoseconds: 100_000_000) }   // 100ms between requests
         }
 
-        if count > 1 && !verbose { appendConsoleOutput(NetworkConsole.echoDotsTerminator()) }   // newline after the progress dots
+        if count > 1 && !verbose {
+            appendConsoleOutput(NetworkConsole.echoDotsTerminator())   // newline after the progress dots
+            if let probeResult = deferredProbeResult {
+                appendConsoleOutput(NetworkConsole.echoProbeResult(probeResult))
+            }
+        }
 
         // Summary (mirrors the CLI: shown for multi-echo runs or when --stats is set),
         // all via the SHARED NetworkConsole formatter.
@@ -6922,7 +6951,9 @@ case "dicom-study":
     /// probe, and association parameters — mirroring the dicom-echo CLI so the
     /// CLI Parity screen can compare the two semantically.
     private func runEchoDiagnostics(host: String, port: UInt16,
-                                    callingAET: String, calledAET: String, timeout: TimeInterval) async {
+                                    callingAET: String, calledAET: String,
+                                    timeout: TimeInterval,
+                                    probe: PresentationContextProbe? = nil) async {
         // All diagnostics chrome flows through the SHARED NetworkConsole formatter
         // (DICOMNetwork) so the Studio panel and the dicom-echo CLI emit byte-identical
         // output (the implementation-class/version strings are read inside the formatter
@@ -6933,9 +6964,13 @@ case "dicom-study":
         appendConsoleOutput(NetworkConsole.echoDiagnoseTest1Header(host: host, port: port))
         do {
             let result = try await DICOMVerificationService.echo(
-                host: host, port: port, callingAE: callingAET, calledAE: calledAET, timeout: timeout)
+                host: host, port: port, callingAE: callingAET, calledAE: calledAET,
+                timeout: timeout, probe: probe)
             appendConsoleOutput(NetworkConsole.echoDiagnoseBasicResult(
                 success: result.success, status: result.status, rtt: result.roundTripTime))
+            if result.success, let probeResult = result.probeResult {
+                appendConsoleOutput(NetworkConsole.echoProbeResult(probeResult))
+            }
         } catch {
             appendConsoleOutput(NetworkConsole.echoDiagnoseBasicError(error.localizedDescription))
             consoleStatus = .error

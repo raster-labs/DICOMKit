@@ -53,22 +53,33 @@ extension ImageViewerViewModel {
     }
 
     /// Resolves the physical pixel spacing calibration for the currently loaded
-    /// DICOM file, checking Pixel Spacing (0028,0030), Imager Pixel Spacing
-    /// (0018,1164), and Nominal Scanned Pixel Spacing (0018,2010), with
-    /// Estimated Radiographic Magnification Factor (0018,1114) correction.
+    /// DICOM file, checking Pixel Spacing (0028,0030), Per-Frame / Shared
+    /// Pixel Measures Sequence (0028,9110), Sequence of Ultrasound Regions
+    /// (0018,6011), Imager Pixel Spacing (0018,1164), and Nominal Scanned Pixel
+    /// Spacing (0018,2010), with Estimated Radiographic Magnification Factor
+    /// (0018,1114) correction via shared `DICOMKit.DICOMImageCalibration`.
     public var currentImageCalibration: CalibrationModel {
         guard let ds = dicomFile?.dataSet else { return .uncalibrated }
-        let base = CalibrationHelpers.resolveCalibration(
-            pixelSpacing: ds.string(for: .pixelSpacing),
-            imagerPixelSpacing: ds.string(for: .imagerPixelSpacing),
-            nominalScannedPixelSpacing: ds.string(for: .nominalScannedPixelSpacing))
-        if let magRaw = ds.string(for: Tag(group: 0x0018, element: 0x1114))?
-            .trimmingCharacters(in: .whitespaces),
-           let mag = Double(magRaw), mag > 0 {
-            return CalibrationHelpers.applyMagnificationCorrection(
-                calibration: base, magnificationFactor: mag)
+        let sharedCal = DICOMImageCalibration(from: ds, frameIndex: max(0, currentFrameIndex))
+        guard sharedCal.isCalibrated else { return .uncalibrated }
+        let mappedSource: CalibrationSource
+        switch sharedCal.source {
+        case .pixelSpacing, .perFramePixelMeasures, .sharedPixelMeasures, .ultrasoundRegions:
+            mappedSource = .pixelSpacing
+        case .imagerPixelSpacing:
+            mappedSource = .imagerPixelSpacing
+        case .nominalScannedPixelSpacing:
+            mappedSource = .nominalScannedPixelSpacing
+        case .manual:
+            mappedSource = .manual
+        case .uncalibrated:
+            mappedSource = .unknown
         }
-        return base
+        return CalibrationModel(
+            pixelSpacingRow: sharedCal.rowSpacingMM,
+            pixelSpacingColumn: sharedCal.columnSpacingMM,
+            source: mappedSource
+        )
     }
 
     /// Computes the linear distance measurement between two normalized points

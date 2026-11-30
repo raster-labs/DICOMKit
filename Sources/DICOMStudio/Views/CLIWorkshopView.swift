@@ -5,6 +5,7 @@
 
 #if canImport(SwiftUI)
 import SwiftUI
+import DICOMDictionary
 #if canImport(AppKit)
 import AppKit
 #elseif canImport(UIKit)
@@ -809,7 +810,7 @@ public struct CLIWorkshopView: View {
             ? "Unchanged (IN PROGRESS)" : "Any"
         let picker = Picker("", selection: parameterBinding(for: param.id)) {
             ForEach(values, id: \.self) { value in
-                Text(value.isEmpty ? emptyLabel : value).tag(value)
+                Text(pickerOptionLabel(param: param, value: value, emptyLabel: emptyLabel)).tag(value)
             }
         }
         .labelsHidden()
@@ -821,6 +822,19 @@ public struct CLIWorkshopView: View {
         } else {
             picker.pickerStyle(.menu)
         }
+    }
+
+    /// Formats picker option labels — displays human-readable SOP Class name + UID
+    /// for `dicom-echo --sop-class` while keeping the PS3.6 Keyword as the bound tag value.
+    private func pickerOptionLabel(param: CLIParameterDefinition, value: String, emptyLabel: String) -> String {
+        if value.isEmpty {
+            return emptyLabel
+        }
+        if viewModel.selectedToolID == "dicom-echo" && param.id == "sop-class",
+           let entry = UIDDictionary.lookup(keyword: value) ?? UIDDictionary.lookup(uid: value) {
+            return "\(entry.name) (\(entry.uid))"
+        }
+        return value
     }
 
     // MARK: - Server Selection

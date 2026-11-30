@@ -8,6 +8,7 @@ import Foundation
 import DICOMCore
 import DICOMKit
 import DICOMDictionary
+import DICOMNetwork
 import DICOMWeb
 
 // MARK: - 16.1 Network Configuration Helpers
@@ -405,6 +406,19 @@ public enum ToolCatalogHelpers: Sendable {
                     helpText: "Connection timeout in seconds",
                     defaultValue: "30",
                     allowedValues: ["5", "10", "15", "30", "60", "120", "300"]
+                ),
+                CLIParameterDefinition(
+                    id: "sop-class", flag: "--sop-class", displayName: "SOP Class",
+                    parameterType: .enumPicker,
+                    placeholder: PresentationContextProbe.storageSOPClassKeywords.first ?? "",
+                    helpText: "Optional single SOP Class UID or PS3.6 Keyword to probe during association negotiation",
+                    defaultValue: PresentationContextProbe.storageSOPClassKeywords.first ?? "",
+                    allowedValues: PresentationContextProbe.storageSOPClassKeywords
+                ),
+                CLIParameterDefinition(
+                    id: "transfer-syntax", flag: "--transfer-syntax", displayName: "Transfer Syntax",
+                    parameterType: .textField, placeholder: "all or htj2k-lossless,htj2k",
+                    helpText: "Transfer syntax(es) to probe for --sop-class: single, comma-separated, or 'all' (requires --sop-class). Available: \(TransferSyntax.negotiableImageTokens.joined(separator: ", "))"
                 ),
                 CLIParameterDefinition(
                     id: "stats", flag: "--stats", displayName: "Show Statistics",
