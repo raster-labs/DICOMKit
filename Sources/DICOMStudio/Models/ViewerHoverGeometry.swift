@@ -333,27 +333,20 @@ public struct ViewerImagePlane: Sendable, Equatable, Hashable {
         return (point[0], point[1], point[2])
     }
 
-    /// Reads the plane from a data set, or `nil` when the file does not place
-    /// its pixels in the patient.
-    public static func make(from dataSet: DataSet) -> ViewerImagePlane? {
-        func numbers(_ tag: Tag) -> [Double]? {
-            guard let raw = dataSet.string(for: tag) else { return nil }
-            return raw.split(separator: "\\")
-                .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+    /// Reads the plane from a data set (supporting both top-level Image Plane attributes
+    /// and Enhanced Multi-Frame Per-Frame / Shared Functional Groups via `DICOMImagePlane`),
+    /// or `nil` when the file does not place its pixels in the patient.
+    public static func make(from dataSet: DataSet, frameIndex: Int = 0) -> ViewerImagePlane? {
+        guard let sharedPlane = DICOMImagePlane(from: dataSet, frameIndex: frameIndex) else {
+            return nil
         }
-
-        guard let position = numbers(.imagePositionPatient), position.count == 3,
-              let orientation = numbers(.imageOrientationPatient), orientation.count == 6,
-              // Pixel Spacing is [between rows, between columns] — PS3.3 C.7.6.3.1.1.
-              let spacing = numbers(.pixelSpacing), spacing.count == 2,
-              spacing[0] > 0, spacing[1] > 0 else { return nil }
-
         return ViewerImagePlane(
-            origin: position,
-            rowDirection: Array(orientation[0..<3]),
-            columnDirection: Array(orientation[3..<6]),
-            rowSpacing: spacing[0],
-            columnSpacing: spacing[1])
+            origin: sharedPlane.origin,
+            rowDirection: sharedPlane.rowDirection,
+            columnDirection: sharedPlane.columnDirection,
+            rowSpacing: sharedPlane.rowSpacingMM,
+            columnSpacing: sharedPlane.columnSpacingMM
+        )
     }
 }
 

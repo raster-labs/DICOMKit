@@ -439,19 +439,21 @@ public enum SRBuilderHelpers: Sendable {
         )
     }
 
-    /// Builds a single measurement group for a tracked measurement (TID 1501 rows 1-3, 6 and a
-    /// CID 7470 "Length" NUM).
+    /// Builds a single measurement group for a tracked measurement in PS3.16 TID 1501 row order
+    /// (Row 2 Tracking Identifier, Row 3 Tracking UID, Row 3b Finding, Row 6 Finding Site with nested Row 7 Laterality, Row 10 NUM).
     public static func buildMeasurementGroup(
         for measurement: TrackedMeasurement
     ) -> SRContentItem {
         var children: [SRContentItem] = []
 
+        // TID 1501 Row 2: Tracking Identifier (112039, DCM)
         children.append(textItem(
             conceptName: trackingIdentifierConcept,
             text: measurement.trackingIdentifier,
             relationship: .hasObsContext
         ))
 
+        // TID 1501 Row 3: Tracking Unique Identifier (112040, DCM)
         if !measurement.trackingUID.isEmpty {
             children.append(uidRefItem(
                 conceptName: trackingUIDConcept,
@@ -460,7 +462,36 @@ public enum SRBuilderHelpers: Sendable {
             ))
         }
 
-        let measurementConcept = CodedConcept(
+        // TID 1501 Row 3b: Finding (121071, DCM)
+        if let finding = measurement.finding {
+            children.append(codeItem(
+                conceptName: findingConcept,
+                code: finding,
+                relationship: .contains
+            ))
+        }
+
+        // TID 1501 Row 6: Finding Site (363698007, SCT), with nested Row 7 Laterality (272741003, SCT)
+        if let site = measurement.findingSite {
+            var siteChildren: [SRContentItem] = []
+            if let lat = measurement.laterality {
+                siteChildren.append(codeItem(
+                    conceptName: CodedConcept(coreConcept: DICOMCore.SRClinicalCatalog.lateralityConcept),
+                    code: lat,
+                    relationship: .hasConceptMod
+                ))
+            }
+            children.append(SRContentItem(
+                valueType: .code,
+                conceptName: findingSiteConcept,
+                relationshipType: .hasConceptMod,
+                codeValue: site,
+                children: siteChildren
+            ))
+        }
+
+        // TID 1501 Row 10: NUM measurement
+        let measurementConcept = measurement.measurementConcept ?? CodedConcept(
             coreConcept: DICOMCore.SRClinicalCatalog.quantityConcept(forUCUMCode: measurement.unit.codeValue)
         )
         children.append(numericItem(
@@ -468,14 +499,6 @@ public enum SRBuilderHelpers: Sendable {
             value: measurement.value,
             unit: measurement.unit
         ))
-
-        if let site = measurement.findingSite {
-            children.append(codeItem(
-                conceptName: findingSiteConcept,
-                code: site,
-                relationship: .hasConceptMod
-            ))
-        }
 
         return containerItem(
             conceptName: measurementGroupConcept,

@@ -53,6 +53,8 @@ public enum PresentationStateSRBridge {
         patient: PresentationStatePatientContext,
         imageWidth: Int = 512,
         imageHeight: Int = 512,
+        calibration: DICOMImageCalibration? = nil,
+        imagePlane: DICOMImagePlane? = nil,
         sopInstanceUID: String? = nil,
         seriesInstanceUID: String? = nil,
         presentationStateSeriesUID: String? = nil,
@@ -71,7 +73,8 @@ public enum PresentationStateSRBridge {
                 from: presentationState,
                 imageWidth: imageWidth,
                 imageHeight: imageHeight,
-                targetCoordinateSpace: .pixel
+                targetCoordinateSpace: .pixel,
+                calibration: calibration
             )
         } else {
             resolvedAnnotations = []
@@ -119,8 +122,17 @@ public enum PresentationStateSRBridge {
 
         // Convert each annotation into a TID 1501 Measurement Group
         for (index, annotation) in resolvedAnnotations.enumerated() {
-            let trackingID = annotation.trackingIdentifier
-                ?? (!annotation.text.isEmpty ? annotation.text : "\(annotation.kind.rawValue.uppercased())-\(index + 1)")
+            let parsedLabel = DICOMAnnotationLabelParser.parse(annotation.text)
+            let trackingID: String
+            if let explicitTracking = annotation.trackingIdentifier, !explicitTracking.isEmpty {
+                trackingID = explicitTracking
+            } else if let parsedTracking = parsedLabel.trackingIdentifier, !parsedTracking.isEmpty {
+                trackingID = parsedTracking
+            } else if !annotation.text.isEmpty && parsedLabel.measurement == nil {
+                trackingID = annotation.text
+            } else {
+                trackingID = "\(annotation.kind.rawValue.uppercased())-\(index + 1)"
+            }
             let trackingUID = annotation.trackingUID ?? UIDGenerator.generateUID().value
 
             let targetSOPClass = annotation.referencedSOPClassUID
@@ -131,12 +143,19 @@ public enum PresentationStateSRBridge {
                 ?? UIDGenerator.generateUID().value
             let targetFrames = annotation.referencedFrameNumbers ?? fallbackImage?.referencedFrameNumbers
 
-            let sourceImageRef = ImageReference(
+            var sourceImageRef = ImageReference(
                 sopClassUID: targetSOPClass,
                 sopInstanceUID: targetSOPInstance,
                 frameNumbers: targetFrames,
                 presentationStateReference: prReference
             )
+            if let segNum = annotation.referencedSegmentNumber {
+                sourceImageRef = sourceImageRef.withSegmentNumbers([segNum])
+            }
+
+            let pixelPts = annotation.points.map {
+                $0.toPixel(space: annotation.coordinateSpace, imageWidth: imageWidth, imageHeight: imageHeight)
+            }
 
             let (graphicType, graphicData) = scoordGeometry(
                 for: annotation,
@@ -147,15 +166,32 @@ public enum PresentationStateSRBridge {
             var groupContents: [MeasurementGroupContent] = []
 
             var effectiveMeasurements = annotation.measurements
-            if annotation.kind == .angle, annotation.points.count == 3, effectiveMeasurements.isEmpty {
-                let v1x = annotation.points[0].x - annotation.points[1].x
-                let v1y = annotation.points[0].y - annotation.points[1].y
-                let v2x = annotation.points[2].x - annotation.points[1].x
-                let v2y = annotation.points[2].y - annotation.points[1].y
-                let denom = hypot(v1x, v1y) * hypot(v2x, v2y)
-                if denom > 1e-9 {
-                    let cosTheta = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / denom))
-                    let deg = acos(cosTheta) * 180.0 / .pi
+            if effectiveMeasurements.isEmpty {
+                if annotation.kind == .ruler, pixelPts.count >= 2 {
+                    let resolvedConcept = parsedLabel.measurementConcept
+                        ?? parsedLabel.measurement?.concept
+                        ?? SNOMEDCode.length.concept
+                    if let cal = calibration, cal.isCalibrated,
+                       let distMM = cal.distanceMM(
+                           fromColumn: pixelPts[0].column,
+                           row: pixelPts[0].row,
+                           toColumn: pixelPts[1].column,
+                           row: pixelPts[1].row
+                       ) {
+                        effectiveMeasurements = [DICOMAnnotationMeasurement(
+                            concept: resolvedConcept,
+                            value: distMM,
+                            units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+                        )]
+                    } else if let m = parsedLabel.measurement {
+                        effectiveMeasurements = [m]
+                    }
+                } else if annotation.kind == .angle, pixelPts.count == 3 {
+                    let deg = (calibration ?? .uncalibrated).angleDegrees(
+                        vertex: pixelPts[1],
+                        ray1: pixelPts[0],
+                        ray2: pixelPts[2]
+                    )
                     effectiveMeasurements = [.angleDegrees(deg)]
                 }
             }
@@ -205,10 +241,28 @@ public enum PresentationStateSRBridge {
                 ))
             }
 
+            let resolvedFinding = annotation.finding ?? parsedLabel.finding
+            var resolvedSite: CodedConcept? = nil
+            var resolvedLaterality = annotation.laterality ?? parsedLabel.laterality
+            if let rawSite = annotation.findingSite ?? parsedLabel.findingSite {
+                let decomposed = SRClinicalCatalog.decomposeAnatomicConcept(rawSite, modifier: resolvedLaterality)
+                resolvedSite = decomposed.findingSite
+                resolvedLaterality = resolvedLaterality ?? decomposed.laterality
+                if resolvedLaterality == nil,
+                   SRClinicalCatalog.isPairedAnatomicSite(decomposed.findingSite),
+                   let plane = imagePlane {
+                    resolvedLaterality = plane.suggestedLaterality(forPoints: pixelPts)
+                }
+            }
+
             if !groupContents.isEmpty {
                 let group = MeasurementGroupData(
                     trackingIdentifier: trackingID,
                     trackingUID: trackingUID,
+                    finding: resolvedFinding,
+                    findingSite: resolvedSite,
+                    laterality: resolvedLaterality,
+                    topographicalModifier: annotation.topographicalModifier,
                     contents: groupContents
                 )
                 builder = builder.addMeasurementGroup(group)
@@ -359,7 +413,17 @@ public enum PresentationStateSRBridge {
             }
         }
 
-        func walk(_ item: AnyContentItem, groupTrackingID: String?, groupTrackingUID: String?, groupText: String?, groupMeasurements: [DICOMAnnotationMeasurement]) {
+        func walk(
+            _ item: AnyContentItem,
+            groupTrackingID: String?,
+            groupTrackingUID: String?,
+            groupText: String?,
+            groupFinding: CodedConcept?,
+            groupFindingSite: CodedConcept?,
+            groupLaterality: CodedConcept?,
+            groupTopographicalModifier: CodedConcept?,
+            groupMeasurements: [DICOMAnnotationMeasurement]
+        ) {
             if let imageItem = item.asImage {
                 imageRefs.append(imageItem.imageReference)
                 if let pr = imageItem.imageReference.presentationStateReference {
@@ -376,6 +440,10 @@ public enum PresentationStateSRBridge {
                 var trackingID = groupTrackingID
                 var trackingUID = groupTrackingUID
                 var textComment = groupText
+                var finding = groupFinding
+                var findingSite = groupFindingSite
+                var laterality = groupLaterality
+                var topographicalModifier = groupTopographicalModifier
                 var measurements = groupMeasurements
                 var containerSCOORDs: [SpatialCoordinatesContentItem] = []
 
@@ -389,18 +457,59 @@ public enum PresentationStateSRBridge {
                         }
                     } else if let uidItem = child.asUIDRef, uidItem.conceptName?.codeValue == "112040" {
                         trackingUID = uidItem.uidValue
+                    } else if let codeItem = child.asCode {
+                        let codeVal = codeItem.conceptName?.codeValue
+                        if codeVal == "121071" {
+                            finding = codeItem.conceptCode
+                        } else if codeVal == "363698007" {
+                            findingSite = codeItem.conceptCode
+                            for nested in codeItem.contentItems {
+                                if let nestedCode = nested.asCode {
+                                    if nestedCode.conceptName?.codeValue == "272741003" {
+                                        laterality = nestedCode.conceptCode
+                                    } else if nestedCode.conceptName?.codeValue == "106233006" {
+                                        topographicalModifier = nestedCode.conceptCode
+                                    }
+                                }
+                            }
+                        } else if codeVal == "272741003" {
+                            laterality = codeItem.conceptCode
+                        } else if codeVal == "106233006" {
+                            topographicalModifier = codeItem.conceptCode
+                        }
                     } else if let numItem = child.asNumeric,
                               let val = numItem.numericValues.first,
                               let concept = numItem.conceptName,
                               let units = numItem.measurementUnits {
                         let m = DICOMAnnotationMeasurement(concept: concept, value: val, units: units)
                         measurements.append(m)
-                        // Check if this NUM has a child INFERRED FROM SCOORD (TID 300 -> TID 320)
+                        // Check if this NUM has a child INFERRED FROM SCOORD (TID 300 -> TID 320) or Finding Site (TID 301)
                         for numChild in numItem.contentItems {
                             if let scoord = numChild.asSpatialCoordinates {
                                 containerSCOORDs.append(scoord)
+                            } else if let numCode = numChild.asCode, numCode.conceptName?.codeValue == "363698007" {
+                                findingSite = findingSite ?? numCode.conceptCode
+                                for nested in numCode.contentItems {
+                                    if let nestedCode = nested.asCode {
+                                        if nestedCode.conceptName?.codeValue == "272741003" {
+                                            laterality = laterality ?? nestedCode.conceptCode
+                                        } else if nestedCode.conceptName?.codeValue == "106233006" {
+                                            topographicalModifier = topographicalModifier ?? nestedCode.conceptCode
+                                        }
+                                    }
+                                }
                             }
-                            walk(numChild, groupTrackingID: trackingID, groupTrackingUID: trackingUID, groupText: textComment, groupMeasurements: [m])
+                            walk(
+                                numChild,
+                                groupTrackingID: trackingID,
+                                groupTrackingUID: trackingUID,
+                                groupText: textComment,
+                                groupFinding: finding,
+                                groupFindingSite: findingSite,
+                                groupLaterality: laterality,
+                                groupTopographicalModifier: topographicalModifier,
+                                groupMeasurements: [m]
+                            )
                         }
                     } else if let scoord = child.asSpatialCoordinates {
                         containerSCOORDs.append(scoord)
@@ -416,6 +525,10 @@ public enum PresentationStateSRBridge {
                         trackingID: trackingID,
                         trackingUID: trackingUID,
                         text: textComment,
+                        finding: finding,
+                        findingSite: findingSite,
+                        laterality: laterality,
+                        topographicalModifier: topographicalModifier,
                         measurements: measurements,
                         imageWidth: imageWidth,
                         imageHeight: imageHeight,
@@ -429,17 +542,47 @@ public enum PresentationStateSRBridge {
 
                 for child in container.contentItems {
                     if child.asSpatialCoordinates == nil && child.asNumeric == nil {
-                        walk(child, groupTrackingID: trackingID, groupTrackingUID: trackingUID, groupText: textComment, groupMeasurements: measurements)
+                        walk(
+                            child,
+                            groupTrackingID: trackingID,
+                            groupTrackingUID: trackingUID,
+                            groupText: textComment,
+                            groupFinding: finding,
+                            groupFindingSite: findingSite,
+                            groupLaterality: laterality,
+                            groupTopographicalModifier: topographicalModifier,
+                            groupMeasurements: measurements
+                        )
                     }
                 }
             } else {
                 for child in item.contentItems {
-                    walk(child, groupTrackingID: groupTrackingID, groupTrackingUID: groupTrackingUID, groupText: groupText, groupMeasurements: groupMeasurements)
+                    walk(
+                        child,
+                        groupTrackingID: groupTrackingID,
+                        groupTrackingUID: groupTrackingUID,
+                        groupText: groupText,
+                        groupFinding: groupFinding,
+                        groupFindingSite: groupFindingSite,
+                        groupLaterality: groupLaterality,
+                        groupTopographicalModifier: groupTopographicalModifier,
+                        groupMeasurements: groupMeasurements
+                    )
                 }
             }
         }
 
-        walk(AnyContentItem(document.rootContent), groupTrackingID: nil, groupTrackingUID: nil, groupText: nil, groupMeasurements: [])
+        walk(
+            AnyContentItem(document.rootContent),
+            groupTrackingID: nil,
+            groupTrackingUID: nil,
+            groupText: nil,
+            groupFinding: nil,
+            groupFindingSite: nil,
+            groupLaterality: nil,
+            groupTopographicalModifier: nil,
+            groupMeasurements: []
+        )
 
         return ExtractedSRAnnotations(
             annotations: annotations,
@@ -529,6 +672,10 @@ public enum PresentationStateSRBridge {
         trackingID: String?,
         trackingUID: String?,
         text: String?,
+        finding: CodedConcept?,
+        findingSite: CodedConcept?,
+        laterality: CodedConcept?,
+        topographicalModifier: CodedConcept?,
         measurements: [DICOMAnnotationMeasurement],
         imageWidth: Int,
         imageHeight: Int,
@@ -559,6 +706,16 @@ public enum PresentationStateSRBridge {
             }
         }
 
+        let linearConceptCodes: Set<String> = [
+            "410668003", // Length
+            "81827009",  // Diameter
+            "103339001", // Long Axis
+            "103340004", // Short Axis
+            "131189007", // Perpendicular Axis
+            "103355008", // Width
+            "131187009"  // Depth
+        ]
+
         let kind: DICOMAnnotationKind
         var outputPoints = pts
         switch scoord.graphicType {
@@ -569,7 +726,13 @@ public enum PresentationStateSRBridge {
         case .ellipse:
             kind = .ellipse
         case .polyline, .polygon:
-            if pts.count == 2, measurements.contains(where: { $0.concept.codeValue == "410668003" || $0.concept.codeMeaning.lowercased().contains("length") }) {
+            if pts.count == 2, measurements.contains(where: {
+                linearConceptCodes.contains($0.concept.codeValue)
+                || $0.concept.codeMeaning.lowercased().contains("length")
+                || $0.concept.codeMeaning.lowercased().contains("diameter")
+                || $0.concept.codeMeaning.lowercased().contains("axis")
+                || $0.concept.codeMeaning.lowercased().contains("width")
+            }) {
                 kind = .ruler
             } else if pts.count == 3, measurements.contains(where: {
                 $0.concept.codeValue == "1483009" || $0.concept.codeValue == "364499001" || $0.concept.codeMeaning.lowercased().contains("angle")
@@ -602,7 +765,12 @@ public enum PresentationStateSRBridge {
             referencedFrameNumbers: selectedImage?.frameNumbers,
             measurements: measurements,
             trackingIdentifier: trackingID,
-            trackingUID: trackingUID
+            trackingUID: trackingUID,
+            finding: finding,
+            findingSite: findingSite,
+            laterality: laterality,
+            topographicalModifier: topographicalModifier,
+            referencedSegmentNumber: selectedImage?.segmentNumbers?.first
         )
     }
 

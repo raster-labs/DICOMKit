@@ -8,6 +8,7 @@ import Testing
 import Foundation
 import DICOMKit
 import DICOMCore
+import DICOMNetwork
 import DICOMWeb
 
 @Suite("CLI Workshop Helpers Tests")
@@ -1341,6 +1342,25 @@ struct CLIWorkshopHelpersTests {
         #expect(priority.allowedValues == ["low", "medium", "high"])
         #expect(priority.defaultValue == "medium")
         #expect(priority.helpText.contains("PS3.7 Table 9.3-1"))
+    }
+
+    @Test("dicom-echo offers --sop-class as a dropdown loaded from DICOMKit with the first SOP class selected by default")
+    func echoSOPClassDropdownAndTransferSyntaxRows() throws {
+        let sop = try #require(netParam("dicom-echo", "sop-class"))
+        #expect(sop.flag == "--sop-class")
+        #expect(sop.parameterType == .enumPicker)
+        #expect(sop.allowedValues == PresentationContextProbe.storageSOPClassKeywords)
+        #expect(!sop.allowedValues.isEmpty)
+        #expect(sop.defaultValue == sop.allowedValues.first)
+        #expect(sop.allowedValues.contains("CTImageStorage"))
+        #expect(sop.allowedValues.contains("MRImageStorage"))
+
+        let ts = try #require(netParam("dicom-echo", "transfer-syntax"))
+        #expect(ts.flag == "--transfer-syntax")
+        #expect(ts.defaultValue.isEmpty)
+        for token in TransferSyntax.negotiableImageTokens {
+            #expect(ts.helpText.contains(token), Comment(rawValue: token))
+        }
     }
 
     @Test("dicom-retrieve / dicom-qr offer --priority (PS3.7 Tables 9.3-9 / 9.3-6), --relational-retrieve (PS3.4 C.5.2.1), --strict-modality and --include-parent-keys")

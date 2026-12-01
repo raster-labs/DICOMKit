@@ -6,6 +6,7 @@
 
 import Foundation
 import DICOMKit
+import DICOMNetwork
 
 // MARK: - ParameterValidationHelpers
 
@@ -272,11 +273,20 @@ public enum ParameterCatalogHelpers {
     }
 
     private static func dicomEcho() -> ToolParameterConfig {
-        ToolParameterConfig(
+        let storageSOPOptions = PresentationContextProbe.availableStorageSOPClasses.map {
+            PickerOption(id: $0.keyword, displayName: "\($0.name) (\($0.uid))", cliValue: $0.keyword)
+        }
+        let defaultSOPClass = storageSOPOptions.first?.cliValue ?? ""
+        return ToolParameterConfig(
             toolName: "dicom-echo",
             parameters: networkParameters(hostDescription: "PACS server hostname or IP address, optionally with port (host:port).", timeoutDefault: 30) + [
                 param("--count", "Count", "Number of echo requests to send.",
                       type: .number(min: 1, max: 1000, step: 1), defaultValue: .int(1)),
+                param("--sop-class", "SOP Class", "Optional single SOP Class UID or PS3.6 Keyword to probe during association negotiation.",
+                      type: .picker(options: storageSOPOptions),
+                      defaultValue: defaultSOPClass.isEmpty ? nil : .string(defaultSOPClass)),
+                param("--transfer-syntax", "Transfer Syntax", "Transfer syntax(es) to probe for --sop-class: single, comma-separated, or 'all' (requires --sop-class).",
+                      type: .text(placeholder: "all or e.g. htj2k-lossless,htj2k")),
                 param("--stats", "Statistics", "Show statistics (min/avg/max round-trip time).", type: .toggle),
                 param("--verbose", "Verbose", "Show verbose output including connection details.", type: .toggle)
             ],

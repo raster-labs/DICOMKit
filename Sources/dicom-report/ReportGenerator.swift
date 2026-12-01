@@ -474,7 +474,11 @@ struct ReportGenerator {
                     output += "\(sectionName.uppercased())\n"
                     output += "-" + String(repeating: "-", count: 78) + "\n\n"
                     for measurement in measurements {
-                        output += "\(measurement.name): \(measurement.value) \(measurement.units)\n"
+                        if let prefix = measurement.contextPrefix, !prefix.isEmpty {
+                            output += "\(prefix) — \(measurement.name): \(measurement.value) \(measurement.units)\n"
+                        } else {
+                            output += "\(measurement.name): \(measurement.value) \(measurement.units)\n"
+                        }
                     }
                 }
             }
@@ -965,6 +969,7 @@ struct ReportGenerator {
             if options.includeMeasurements {
                 let measurements = extractMeasurements()
                 if !measurements.isEmpty {
+                    let hasContext = measurements.contains { $0.hasAnatomicalOrTrackingContext }
                     html += """
                     <div class="measurements">
                         <h2>\(escapeHTML(sectionName))</h2>
@@ -974,6 +979,14 @@ struct ReportGenerator {
                                     <th>\(escapeHTML(language.localizedLabel("Measurement")))</th>
                                     <th>\(escapeHTML(language.localizedLabel("Value")))</th>
                                     <th>\(escapeHTML(language.localizedLabel("Units")))</th>
+                    """
+                    if hasContext {
+                        html += """
+                                    <th>Target</th>
+                                    <th>Anatomy</th>
+                        """
+                    }
+                    html += """
                                 </tr>
                             </thead>
                             <tbody>
@@ -984,6 +997,14 @@ struct ReportGenerator {
                                     <td>\(escapeHTML(measurement.name))</td>
                                     <td>\(escapeHTML(measurement.value))</td>
                                     <td>\(escapeHTML(measurement.units))</td>
+                        """
+                        if hasContext {
+                            html += """
+                                    <td>\(escapeHTML(measurement.targetSummary))</td>
+                                    <td>\(escapeHTML(measurement.anatomySummary))</td>
+                            """
+                        }
+                        html += """
                                 </tr>
                         """
                     }
@@ -1079,12 +1100,31 @@ struct ReportGenerator {
             ],
             "content_item_count": document.contentItemCount,
             "content": serializeContentTree(document.rootContent),
-            "measurements": options.includeMeasurements ? extractMeasurements().map { measurement in
-                [
+            "measurements": options.includeMeasurements ? extractMeasurements().map { measurement -> [String: Any] in
+                var entry: [String: Any] = [
                     "name": measurement.name,
                     "value": measurement.value,
                     "units": measurement.units
                 ]
+                if let trackingID = measurement.trackingIdentifier {
+                    entry["tracking_identifier"] = trackingID
+                }
+                if let trackingUID = measurement.trackingUID {
+                    entry["tracking_uid"] = trackingUID
+                }
+                if let finding = measurement.finding {
+                    entry["finding"] = finding
+                }
+                if let site = measurement.findingSite {
+                    entry["finding_site"] = site
+                }
+                if let lat = measurement.laterality {
+                    entry["laterality"] = lat
+                }
+                if let prefix = measurement.contextPrefix {
+                    entry["display_label"] = "\(prefix) \(measurement.name): \(measurement.value) \(measurement.units)"
+                }
+                return entry
             } : [],
             "referenced_images": collectImageItems().map { imageItem in
                 [
@@ -1209,12 +1249,21 @@ struct ReportGenerator {
             if options.includeMeasurements {
                 let measurements = extractMeasurements()
                 if !measurements.isEmpty {
+                    let hasContext = measurements.contains { $0.hasAnatomicalOrTrackingContext }
                     md += "\n---\n\n"
                     md += "## \(sectionName)\n\n"
-                    md += "| \(language.localizedLabel("Measurement")) | \(language.localizedLabel("Value")) | \(language.localizedLabel("Units")) |\n"
-                    md += "|-------------|-------|-------|\n"
-                    for measurement in measurements {
-                        md += "| \(measurement.name) | \(measurement.value) | \(measurement.units) |\n"
+                    if hasContext {
+                        md += "| \(language.localizedLabel("Measurement")) | \(language.localizedLabel("Value")) | \(language.localizedLabel("Units")) | Target | Anatomy |\n"
+                        md += "|-------------|-------|-------|--------|---------|\n"
+                        for measurement in measurements {
+                            md += "| \(measurement.name) | \(measurement.value) | \(measurement.units) | \(measurement.targetSummary) | \(measurement.anatomySummary) |\n"
+                        }
+                    } else {
+                        md += "| \(language.localizedLabel("Measurement")) | \(language.localizedLabel("Value")) | \(language.localizedLabel("Units")) |\n"
+                        md += "|-------------|-------|-------|\n"
+                        for measurement in measurements {
+                            md += "| \(measurement.name) | \(measurement.value) | \(measurement.units) |\n"
+                        }
                     }
                     md += "\n"
                 }
@@ -1295,8 +1344,61 @@ struct ReportGenerator {
     private func extractMeasurements() -> [ReportMeasurement] {
         var measurements: [ReportMeasurement] = []
 
-        func collectMeasurements(from item: AnyContentItem) {
+        struct GroupContext {
+            var trackingIdentifier: String?
+            var trackingUID: String?
+            var finding: String?
+            var findingSite: String?
+            var laterality: String?
+        }
+
+        func inspectCodeItem(_ codeItem: CodeContentItem, into ctx: inout GroupContext) {
+            let codeVal = codeItem.conceptName?.codeValue
+            if codeVal == "121071" {
+                ctx.finding = codeItem.conceptCode.codeMeaning
+            } else if codeVal == "363698007" {
+                ctx.findingSite = codeItem.conceptCode.codeMeaning
+                for nested in codeItem.contentItems {
+                    if let nestedCode = nested.asCode, nestedCode.conceptName?.codeValue == "272741003" {
+                        ctx.laterality = nestedCode.conceptCode.codeMeaning
+                    }
+                }
+            } else if codeVal == "272741003" {
+                ctx.laterality = codeItem.conceptCode.codeMeaning
+            }
+            for child in codeItem.contentItems {
+                if let childCode = child.asCode {
+                    inspectCodeItem(childCode, into: &ctx)
+                }
+            }
+        }
+
+        func collectMeasurements(from item: AnyContentItem, context: GroupContext) {
+            var currentContext = context
+
+            if let container = item.asContainer {
+                if container.conceptName?.codeValue == "125007" {
+                    // Start fresh group context for a TID 1501 Measurement Group
+                    currentContext = GroupContext()
+                }
+                for child in container.contentItems {
+                    if let textItem = child.asText, textItem.conceptName?.codeValue == "112039" {
+                        currentContext.trackingIdentifier = textItem.textValue
+                    } else if let uidItem = child.asUIDRef, uidItem.conceptName?.codeValue == "112040" {
+                        currentContext.trackingUID = uidItem.uidValue
+                    } else if let codeItem = child.asCode {
+                        inspectCodeItem(codeItem, into: &currentContext)
+                    }
+                }
+            }
+
             if let numItem = item.asNumeric {
+                var numContext = currentContext
+                for numChild in numItem.contentItems {
+                    if let codeItem = numChild.asCode {
+                        inspectCodeItem(codeItem, into: &numContext)
+                    }
+                }
                 let name = item.conceptName?.codeMeaning ?? "Measurement"
                 let value: String
                 if let firstValue = numItem.numericValues.first {
@@ -1305,16 +1407,25 @@ struct ReportGenerator {
                     value = "N/A"
                 }
                 let units = numItem.measurementUnits?.codeMeaning ?? ""
-                measurements.append(ReportMeasurement(name: name, value: value, units: units))
+                measurements.append(ReportMeasurement(
+                    name: name,
+                    value: value,
+                    units: units,
+                    trackingIdentifier: numContext.trackingIdentifier,
+                    trackingUID: numContext.trackingUID,
+                    finding: numContext.finding,
+                    findingSite: numContext.findingSite,
+                    laterality: numContext.laterality
+                ))
             }
 
             for child in item.contentItems {
-                collectMeasurements(from: child)
+                collectMeasurements(from: child, context: currentContext)
             }
         }
 
         for child in document.rootContent.contentItems {
-            collectMeasurements(from: child)
+            collectMeasurements(from: child, context: GroupContext())
         }
 
         return measurements
@@ -1388,6 +1499,83 @@ struct ReportMeasurement {
     let name: String
     let value: String
     let units: String
+    let trackingIdentifier: String?
+    let trackingUID: String?
+    let finding: String?
+    let findingSite: String?
+    let laterality: String?
+
+    init(
+        name: String,
+        value: String,
+        units: String,
+        trackingIdentifier: String? = nil,
+        trackingUID: String? = nil,
+        finding: String? = nil,
+        findingSite: String? = nil,
+        laterality: String? = nil
+    ) {
+        self.name = name
+        self.value = value
+        self.units = units
+        self.trackingIdentifier = trackingIdentifier
+        self.trackingUID = trackingUID
+        self.finding = finding
+        self.findingSite = findingSite
+        self.laterality = laterality
+    }
+
+    var hasAnatomicalOrTrackingContext: Bool {
+        trackingIdentifier != nil || finding != nil || findingSite != nil || laterality != nil
+    }
+
+    var anatomySummary: String {
+        switch (laterality, findingSite) {
+        case let (lat?, site?):
+            if site.lowercased().hasPrefix(lat.lowercased()) {
+                return site
+            }
+            return "\(lat) \(site)"
+        case let (nil, site?):
+            return site
+        case let (lat?, nil):
+            return lat
+        case (nil, nil):
+            return ""
+        }
+    }
+
+    var targetSummary: String {
+        switch (trackingIdentifier, finding) {
+        case let (track?, find?):
+            if track.lowercased().contains(find.lowercased()) {
+                return track
+            }
+            return "\(track) (\(find))"
+        case let (track?, nil):
+            return track
+        case let (nil, find?):
+            return find
+        case (nil, nil):
+            return ""
+        }
+    }
+
+    var contextPrefix: String? {
+        let anat = anatomySummary
+        let targ = targetSummary
+        if !targ.isEmpty && !anat.isEmpty {
+            if targ.lowercased().contains(anat.lowercased()) {
+                return targ
+            }
+            return "\(targ) [\(anat)]"
+        } else if !targ.isEmpty {
+            return targ
+        } else if !anat.isEmpty {
+            return anat
+        }
+        return nil
+    }
 }
 
 enum ReportError: LocalizedError {

@@ -210,14 +210,25 @@ public struct SegmentationParser {
             // Parse Segmented Property Category Code Sequence
             let category = parseCodedConcept(from: item, sequenceTag: .segmentedPropertyCategoryCodeSequence)
             
-            // Parse Segmented Property Type Code Sequence
+            // Parse Segmented Property Type Code Sequence and nested Segmented Property Type Modifier Code Sequence (0062,0011)
             let type = parseCodedConcept(from: item, sequenceTag: .segmentedPropertyTypeCodeSequence)
+            let typeModifier: CodedConcept? = {
+                if let typeItem = item[.segmentedPropertyTypeCodeSequence]?.sequenceItems?.first,
+                   let nestedMod = parseCodedConcept(from: typeItem, sequenceTag: .segmentedPropertyTypeModifierCodeSequence) {
+                    return nestedMod
+                }
+                return parseCodedConcept(from: item, sequenceTag: .segmentedPropertyTypeModifierCodeSequence)
+            }()
             
-            // Parse Anatomic Region Sequence
+            // Parse Anatomic Region Sequence and nested Anatomic Region Modifier Sequence (0008,2220)
             let anatomicRegion = parseCodedConcept(from: item, sequenceTag: .anatomicRegionSequence)
-            
-            // Parse Anatomic Region Modifier Sequence
-            let anatomicRegionModifier = parseCodedConcept(from: item, sequenceTag: .anatomicRegionModifierSequence)
+            let anatomicRegionModifier: CodedConcept? = {
+                if let regionItem = item[.anatomicRegionSequence]?.sequenceItems?.first,
+                   let nestedMod = parseCodedConcept(from: regionItem, sequenceTag: .anatomicRegionModifierSequence) {
+                    return nestedMod
+                }
+                return parseCodedConcept(from: item, sequenceTag: .anatomicRegionModifierSequence)
+            }()
             
             // Parse Recommended Display CIELab Value
             var recommendedDisplayCIELabValue: CIELabColor? = nil
@@ -241,6 +252,7 @@ public struct SegmentationParser {
                 segmentAlgorithmName: segmentAlgorithmName,
                 category: category,
                 type: type,
+                typeModifier: typeModifier,
                 anatomicRegion: anatomicRegion,
                 anatomicRegionModifier: anatomicRegionModifier,
                 recommendedDisplayCIELabValue: recommendedDisplayCIELabValue,

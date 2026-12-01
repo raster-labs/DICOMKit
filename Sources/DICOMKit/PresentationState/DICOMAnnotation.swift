@@ -127,6 +127,60 @@ public struct DICOMAnnotationMeasurement: Sendable, Hashable, Codable {
         )
     }
 
+    /// Linear distance / length measurement in pixels (for uncalibrated images).
+    public static func lengthPixels(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: CodedConcept(codeValue: "410668003", codingSchemeDesignator: "SCT", codeMeaning: "Length"),
+            value: value,
+            units: SRClinicalCatalog.ucumPixels
+        )
+    }
+
+    /// Diameter measurement in millimeters (`(81827009, SCT, "Diameter")`).
+    public static func diameterMM(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.diameter.concept,
+            value: value,
+            units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+        )
+    }
+
+    /// Long axis measurement in millimeters (`(103339001, SCT, "Long Axis")`).
+    public static func longAxisMM(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.longAxis.concept,
+            value: value,
+            units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+        )
+    }
+
+    /// Short axis measurement in millimeters (`(103340004, SCT, "Short Axis")`).
+    public static func shortAxisMM(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.shortAxis.concept,
+            value: value,
+            units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+        )
+    }
+
+    /// Width measurement in millimeters (`(103355008, SCT, "Width")`).
+    public static func widthMM(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.width.concept,
+            value: value,
+            units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+        )
+    }
+
+    /// Depth measurement in millimeters (`(131187009, SCT, "Depth")`).
+    public static func depthMM(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: CodedConcept(codeValue: "131187009", codingSchemeDesignator: "SCT", codeMeaning: "Depth"),
+            value: value,
+            units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+        )
+    }
+
     /// Area measurement in square millimeters.
     public static func areaMM2(_ value: Double) -> DICOMAnnotationMeasurement {
         DICOMAnnotationMeasurement(
@@ -136,10 +190,37 @@ public struct DICOMAnnotationMeasurement: Sendable, Hashable, Codable {
         )
     }
 
-    /// Angle measurement in degrees.
+    /// Volume measurement in cubic millimeters (`mm3`).
+    public static func volumeMM3(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.volume.concept,
+            value: value,
+            units: SRClinicalCatalog.ucumCubicMillimeter
+        )
+    }
+
+    /// Volume measurement in cubic centimeters (`cm3`).
+    public static func volumeCM3(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.volume.concept,
+            value: value,
+            units: SRClinicalCatalog.ucumCubicCentimeter
+        )
+    }
+
+    /// Volume measurement in milliliters (`ml`).
+    public static func volumeML(_ value: Double) -> DICOMAnnotationMeasurement {
+        DICOMAnnotationMeasurement(
+            concept: SNOMEDCode.volume.concept,
+            value: value,
+            units: SRClinicalCatalog.ucumMilliliter
+        )
+    }
+
+    /// Angle measurement in degrees (`(364499001, SCT, "Angle")`).
     public static func angleDegrees(_ value: Double) -> DICOMAnnotationMeasurement {
         DICOMAnnotationMeasurement(
-            concept: CodedConcept(codeValue: "1483009", codingSchemeDesignator: "SCT", codeMeaning: "Angle"),
+            concept: CodedConcept(codeValue: "364499001", codingSchemeDesignator: "SCT", codeMeaning: "Angle"),
             value: value,
             units: CodedConcept(codeValue: "deg", codingSchemeDesignator: "UCUM", codeMeaning: "degree")
         )
@@ -172,9 +253,300 @@ public struct DICOMAnnotationMeasurement: Sendable, Hashable, Codable {
         case "deg": unitLabel = "°"
         case "mm2": unitLabel = "mm²"
         case "cm2": unitLabel = "cm²"
+        case "mm3": unitLabel = "mm³"
+        case "cm3": unitLabel = "cm³"
+        case "{pixels}": unitLabel = "px"
         default: unitLabel = units.codeValue
         }
         return "\(formattedValue) \(unitLabel)"
+    }
+}
+
+/// Parses human-readable annotation labels (such as `"86.4 mm"`, `"Left Kidney: 86.4 mm"`,
+/// `"Left Kidney Length: 86.4 mm"`, `"Liver Lesion Diameter: 24.0 mm"`, `"Aortic Diameter: 18.0 mm"`,
+/// or `"Left Kidney"`) into structured measurement and anatomical context so formatted distance strings
+/// are never confused with `Tracking Identifier (112039, DCM)`.
+public struct DICOMAnnotationLabelParser: Sendable, Equatable {
+    public let trackingIdentifier: String?
+    public let measurement: DICOMAnnotationMeasurement?
+    public let measurementConcept: CodedConcept?
+    public let findingSite: CodedConcept?
+    public let laterality: CodedConcept?
+    public let finding: CodedConcept?
+
+    public static func parse(
+        _ rawText: String,
+        defaultConcept: CodedConcept = SNOMEDCode.length.concept
+    ) -> DICOMAnnotationLabelParser {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return DICOMAnnotationLabelParser(
+                trackingIdentifier: nil,
+                measurement: nil,
+                measurementConcept: nil,
+                findingSite: nil,
+                laterality: nil,
+                finding: nil
+            )
+        }
+
+        // Check for optional prefix before ":" or "—" followed by a numeric value and unit
+        var prefixText: String? = nil
+        var numericCandidate = trimmed
+        if let colonRange = trimmed.range(of: ":") {
+            let before = String(trimmed[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let after = String(trimmed[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if !before.isEmpty, !after.isEmpty {
+                prefixText = before
+                numericCandidate = after
+            }
+        }
+
+        let parsedValueUnit = parseTrailingNumericAndUnit(from: numericCandidate)
+        let effectivePrefix: String?
+        if parsedValueUnit != nil {
+            if let prefixText {
+                effectivePrefix = prefixText
+            } else if let residual = parsedValueUnit?.leadingLabel, !residual.isEmpty {
+                effectivePrefix = residual
+            } else {
+                effectivePrefix = nil
+            }
+        } else {
+            effectivePrefix = trimmed
+        }
+
+        let semantics = parseAnatomicalSemantics(from: effectivePrefix)
+        let resolvedConcept = semantics.measurementConcept
+            ?? parsedValueUnit?.inferredConcept
+            ?? defaultConcept
+
+        let measurement: DICOMAnnotationMeasurement?
+        if let vu = parsedValueUnit {
+            measurement = DICOMAnnotationMeasurement(
+                concept: resolvedConcept,
+                value: vu.value,
+                units: vu.unitConcept
+            )
+        } else {
+            measurement = nil
+        }
+
+        return DICOMAnnotationLabelParser(
+            trackingIdentifier: semantics.trackingIdentifier,
+            measurement: measurement,
+            measurementConcept: semantics.measurementConcept,
+            findingSite: semantics.findingSite,
+            laterality: semantics.laterality,
+            finding: semantics.finding
+        )
+    }
+
+    private static func parseTrailingNumericAndUnit(
+        from text: String
+    ) -> (leadingLabel: String?, value: Double, unitConcept: CodedConcept, inferredConcept: CodedConcept?)? {
+        let tokens = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { return nil }
+
+        // Check last token or last two tokens for `<number><unit>` or `<number> <unit>`
+        if tokens.count >= 2,
+           let unitInfo = resolveUnit(tokens[tokens.count - 1]),
+           let value = Double(tokens[tokens.count - 2]) {
+            let leading = tokens.dropLast(2).joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: ":-— "))
+            return (
+                leadingLabel: leading.isEmpty ? nil : leading,
+                value: value,
+                unitConcept: unitInfo.unit,
+                inferredConcept: unitInfo.quantityConcept
+            )
+        }
+
+        // Check single token with attached unit like "45.0°" or "86.4mm"
+        let last = tokens[tokens.count - 1]
+        for suffix in ["mm²", "mm2", "cm²", "cm2", "mm³", "mm3", "cm³", "cm3", "mm", "cm", "ml", "mL", "deg", "px", "HU", "°"] {
+            if last.hasSuffix(suffix) {
+                let numPart = String(last.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                if let value = Double(numPart), let unitInfo = resolveUnit(suffix) {
+                    let leading = tokens.dropLast(1).joined(separator: " ")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ":-— "))
+                    return (
+                        leadingLabel: leading.isEmpty ? nil : leading,
+                        value: value,
+                        unitConcept: unitInfo.unit,
+                        inferredConcept: unitInfo.quantityConcept
+                    )
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func resolveUnit(_ rawUnit: String) -> (unit: CodedConcept, quantityConcept: CodedConcept?)? {
+        switch rawUnit.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "mm", "MM":
+            return (CodedConcept(codeValue: "mm", scheme: .UCUM, codeMeaning: "millimeter"), nil)
+        case "cm", "CM":
+            return (CodedConcept(codeValue: "cm", scheme: .UCUM, codeMeaning: "centimeter"), nil)
+        case "mm2", "mm²", "MM2":
+            return (SRClinicalCatalog.ucumSquareMillimeter, SNOMEDCode.area.concept)
+        case "cm2", "cm²", "CM2":
+            return (SRClinicalCatalog.ucumSquareCentimeter, SNOMEDCode.area.concept)
+        case "mm3", "mm³", "MM3":
+            return (SRClinicalCatalog.ucumCubicMillimeter, SNOMEDCode.volume.concept)
+        case "cm3", "cm³", "CM3":
+            return (SRClinicalCatalog.ucumCubicCentimeter, SNOMEDCode.volume.concept)
+        case "ml", "mL", "ML":
+            return (SRClinicalCatalog.ucumMilliliter, SNOMEDCode.volume.concept)
+        case "deg", "DEG", "°":
+            return (
+                SRClinicalCatalog.ucumDegree,
+                CodedConcept(codeValue: "364499001", scheme: .SCT, codeMeaning: "Angle")
+            )
+        case "px", "PX", "pixels", "{pixels}":
+            return (SRClinicalCatalog.ucumPixels, nil)
+        case "HU", "hu", "[hnsf'U]":
+            return (
+                SRClinicalCatalog.ucumHounsfieldUnit,
+                CodedConcept(codeValue: "112031", scheme: .DCM, codeMeaning: "Attenuation Coefficient")
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func parseAnatomicalSemantics(
+        from label: String?
+    ) -> (
+        trackingIdentifier: String?,
+        measurementConcept: CodedConcept?,
+        findingSite: CodedConcept?,
+        laterality: CodedConcept?,
+        finding: CodedConcept?
+    ) {
+        guard let raw = label?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return (nil, nil, nil, nil, nil)
+        }
+
+        // 1. Check exact match against SRClinicalCatalog.anatomicalMeasurementPresets
+        let lower = raw.lowercased()
+        if let preset = SRClinicalCatalog.anatomicalMeasurementPresets.first(where: {
+            $0.displayName.lowercased() == lower
+        }) {
+            return (
+                trackingIdentifier: preset.trackingIdentifier,
+                measurementConcept: preset.measurementConcept,
+                findingSite: preset.findingSite,
+                laterality: preset.laterality,
+                finding: preset.finding
+            )
+        }
+
+        // 2. Extract laterality prefix/token ("Left", "Right", "Bilateral")
+        var laterality: CodedConcept? = nil
+        if lower.hasPrefix("left ") || lower.contains(" left ") {
+            laterality = SNOMEDCode.left.concept
+        } else if lower.hasPrefix("right ") || lower.contains(" right ") {
+            laterality = SNOMEDCode.right.concept
+        } else if lower.hasPrefix("bilateral ") || lower.contains(" bilateral ") {
+            laterality = SNOMEDCode.bilateral.concept
+        }
+
+        // 3. Extract measurement concept suffix ("Length", "Diameter", "Long Axis", "Short Axis", "Width", "Depth", "Area", "Volume", "Angle")
+        var measurementConcept: CodedConcept? = nil
+        var strippedLabel = raw
+        let conceptSuffixes: [(suffix: String, concept: CodedConcept)] = [
+            ("perpendicular axis", SNOMEDCode.perpendicularAxis.concept),
+            ("long axis", SNOMEDCode.longAxis.concept),
+            ("short axis", SNOMEDCode.shortAxis.concept),
+            ("circumference", SNOMEDCode.circumference.concept),
+            ("perimeter", SNOMEDCode.perimeter.concept),
+            ("diameter", SNOMEDCode.diameter.concept),
+            ("length", SNOMEDCode.length.concept),
+            ("width", SNOMEDCode.width.concept),
+            ("depth", CodedConcept(codeValue: "131187009", scheme: .SCT, codeMeaning: "Depth")),
+            ("volume", SNOMEDCode.volume.concept),
+            ("area", SNOMEDCode.area.concept),
+            ("angle", CodedConcept(codeValue: "364499001", scheme: .SCT, codeMeaning: "Angle")),
+        ]
+        for item in conceptSuffixes {
+            if lower.hasSuffix(" " + item.suffix) {
+                measurementConcept = item.concept
+                strippedLabel = String(raw.dropLast(item.suffix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+
+        // 4. Extract findingSite ("Kidney", "Liver", "Aorta"/"Aortic", "Spleen"/"Splenic", "Lung"/"Pulmonary", etc.)
+        var findingSite: CodedConcept? = nil
+        let anatomicSynonyms: [(keyword: String, concept: CodedConcept, canonicalTarget: String)] = [
+            ("kidney", SNOMEDCode.kidney.concept, "Kidney"),
+            ("renal", SNOMEDCode.kidney.concept, "Kidney"),
+            ("liver", SNOMEDCode.liver.concept, "Liver"),
+            ("hepatic", SNOMEDCode.liver.concept, "Liver"),
+            ("aorta", SNOMEDCode.aorta.concept, "Aorta"),
+            ("aortic", SNOMEDCode.aorta.concept, "Aorta"),
+            ("spleen", SNOMEDCode.spleen.concept, "Spleen"),
+            ("splenic", SNOMEDCode.spleen.concept, "Spleen"),
+            ("pancreas", SNOMEDCode.pancreas.concept, "Pancreas"),
+            ("pancreatic", SNOMEDCode.pancreas.concept, "Pancreas"),
+            ("gallbladder", CodedConcept(codeValue: "28231008", scheme: .SCT, codeMeaning: "Gallbladder"), "Gallbladder"),
+            ("adrenal", CodedConcept(codeValue: "23451007", scheme: .SCT, codeMeaning: "Adrenal gland"), "Adrenal gland"),
+            ("lung", SNOMEDCode.lung.concept, "Lung"),
+            ("pulmonary", SNOMEDCode.lung.concept, "Lung"),
+            ("heart", SNOMEDCode.heart.concept, "Heart"),
+            ("cardiac", SNOMEDCode.heart.concept, "Heart"),
+            ("thyroid", SNOMEDCode.thyroidGland.concept, "Thyroid gland"),
+            ("breast", SNOMEDCode.breast.concept, "Breast"),
+            ("brain", SNOMEDCode.brain.concept, "Brain"),
+            ("prostate", SNOMEDCode.prostate.concept, "Prostate"),
+            ("uterus", SNOMEDCode.uterus.concept, "Uterus"),
+            ("ovary", SNOMEDCode.ovary.concept, "Ovary"),
+            ("ovarian", SNOMEDCode.ovary.concept, "Ovary"),
+            ("bladder", SNOMEDCode.bladder.concept, "Bladder"),
+            ("colon", SNOMEDCode.colon.concept, "Colon"),
+            ("stomach", SNOMEDCode.stomach.concept, "Stomach"),
+            ("femur", SNOMEDCode.femur.concept, "Femur"),
+            ("humerus", SNOMEDCode.humerus.concept, "Humerus"),
+        ]
+        var canonicalSiteName: String? = nil
+        for syn in anatomicSynonyms {
+            if lower.contains(syn.keyword) {
+                findingSite = syn.concept
+                canonicalSiteName = syn.canonicalTarget
+                break
+            }
+        }
+
+        // 5. Extract finding ("Lesion", "Mass", "Nodule", "Cyst", "Neoplasm", "Tumor")
+        var finding: CodedConcept? = nil
+        for f in SRClinicalCatalog.findingTypes {
+            if lower.contains(f.displayName.lowercased()) {
+                finding = f.concept
+                break
+            }
+        }
+
+        // Normalize adjective-form tracking identifiers like "Aortic" -> "Aorta" when stripped of "Diameter"
+        var finalTrackingID = strippedLabel.isEmpty ? raw : strippedLabel
+        if finalTrackingID.lowercased() == "aortic", let canonicalSiteName {
+            finalTrackingID = canonicalSiteName
+        } else if finalTrackingID.lowercased() == "splenic", let canonicalSiteName {
+            finalTrackingID = canonicalSiteName
+        } else if finalTrackingID.lowercased() == "hepatic", let canonicalSiteName {
+            finalTrackingID = canonicalSiteName
+        } else if finalTrackingID.lowercased() == "renal", let canonicalSiteName {
+            finalTrackingID = canonicalSiteName
+        }
+
+        return (
+            trackingIdentifier: finalTrackingID,
+            measurementConcept: measurementConcept,
+            findingSite: findingSite,
+            laterality: laterality,
+            finding: finding
+        )
     }
 }
 
@@ -252,6 +624,16 @@ public struct DICOMAnnotation: Sendable, Hashable, Identifiable, Codable {
     public var trackingIdentifier: String?
     /// Optional tracking UID for TID 1500 planar ROI measurements.
     public var trackingUID: String?
+    /// Optional coded clinical finding (TID 1501 Row 3b `Finding (121071, DCM)`).
+    public var finding: CodedConcept?
+    /// Optional coded anatomical structure (TID 1501 Row 6 `Finding Site (363698007, SCT)`).
+    public var findingSite: CodedConcept?
+    /// Optional coded laterality (TID 1501 Row 7 `Laterality (272741003, SCT)` nested under `Finding Site`).
+    public var laterality: CodedConcept?
+    /// Optional coded topographical modifier (TID 1501 Row 8 `Topographical modifier (106233006, SCT)` nested under `Finding Site`).
+    public var topographicalModifier: CodedConcept?
+    /// Optional referenced DICOM Segmentation segment number `(0062,000B)`.
+    public var referencedSegmentNumber: Int?
 
     public static let defaultLayerName = "ANNOTATIONS"
     public static let defaultScale: Double = 0.028
@@ -273,7 +655,12 @@ public struct DICOMAnnotation: Sendable, Hashable, Identifiable, Codable {
         referencedFrameNumbers: [Int]? = nil,
         measurements: [DICOMAnnotationMeasurement] = [],
         trackingIdentifier: String? = nil,
-        trackingUID: String? = nil
+        trackingUID: String? = nil,
+        finding: CodedConcept? = nil,
+        findingSite: CodedConcept? = nil,
+        laterality: CodedConcept? = nil,
+        topographicalModifier: CodedConcept? = nil,
+        referencedSegmentNumber: Int? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -292,6 +679,11 @@ public struct DICOMAnnotation: Sendable, Hashable, Identifiable, Codable {
         self.measurements = measurements
         self.trackingIdentifier = trackingIdentifier
         self.trackingUID = trackingUID
+        self.finding = finding
+        self.findingSite = findingSite
+        self.laterality = laterality
+        self.topographicalModifier = topographicalModifier
+        self.referencedSegmentNumber = referencedSegmentNumber
     }
 
     /// Returns `true` when this annotation applies to the given image SOP Instance UID and optional 1-based frame number.
@@ -359,13 +751,25 @@ public struct DICOMAnnotation: Sendable, Hashable, Identifiable, Codable {
         from start: DICOMAnnotationPoint,
         to end: DICOMAnnotationPoint,
         distanceMM: Double? = nil,
+        measurementConcept: CodedConcept = SNOMEDCode.length.concept,
+        trackingIdentifier: String? = nil,
+        trackingUID: String? = nil,
+        finding: CodedConcept? = nil,
+        findingSite: CodedConcept? = nil,
+        laterality: CodedConcept? = nil,
         coordinateSpace: DICOMAnnotationCoordinateSpace = .pixel,
         color: DICOMAnnotationColor = .yellow,
         referencedSOPClassUID: String? = nil,
         referencedSOPInstanceUID: String? = nil,
         referencedFrameNumbers: [Int]? = nil
     ) -> DICOMAnnotation {
-        let measurements = distanceMM.map { [DICOMAnnotationMeasurement.lengthMM($0)] } ?? []
+        let measurements = distanceMM.map {
+            [DICOMAnnotationMeasurement(
+                concept: measurementConcept,
+                value: $0,
+                units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+            )]
+        } ?? []
         let label = measurements.first?.formattedString ?? ""
         return DICOMAnnotation(
             kind: .ruler,
@@ -376,7 +780,12 @@ public struct DICOMAnnotation: Sendable, Hashable, Identifiable, Codable {
             referencedSOPClassUID: referencedSOPClassUID,
             referencedSOPInstanceUID: referencedSOPInstanceUID,
             referencedFrameNumbers: referencedFrameNumbers,
-            measurements: measurements
+            measurements: measurements,
+            trackingIdentifier: trackingIdentifier,
+            trackingUID: trackingUID,
+            finding: finding,
+            findingSite: findingSite,
+            laterality: laterality
         )
     }
 
@@ -620,7 +1029,8 @@ public enum DICOMAnnotationConverter {
         frameNumber: Int? = nil,
         imageWidth: Int,
         imageHeight: Int,
-        targetCoordinateSpace: DICOMAnnotationCoordinateSpace = .pixel
+        targetCoordinateSpace: DICOMAnnotationCoordinateSpace = .pixel,
+        calibration: DICOMImageCalibration? = nil
     ) -> [DICOMAnnotation] {
         annotations(
             from: document.graphicAnnotations,
@@ -629,7 +1039,8 @@ public enum DICOMAnnotationConverter {
             frameNumber: frameNumber,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
-            targetCoordinateSpace: targetCoordinateSpace
+            targetCoordinateSpace: targetCoordinateSpace,
+            calibration: calibration
         )
     }
 
@@ -641,7 +1052,8 @@ public enum DICOMAnnotationConverter {
         frameNumber: Int? = nil,
         imageWidth: Int,
         imageHeight: Int,
-        targetCoordinateSpace: DICOMAnnotationCoordinateSpace = .pixel
+        targetCoordinateSpace: DICOMAnnotationCoordinateSpace = .pixel,
+        calibration: DICOMImageCalibration? = nil
     ) -> [DICOMAnnotation] {
         guard imageWidth > 0, imageHeight > 0 else { return [] }
         let layerColors: [String: DICOMAnnotationColor] = Dictionary(
@@ -677,7 +1089,8 @@ public enum DICOMAnnotationConverter {
                     primaryRef: primaryRef,
                     imageWidth: imageWidth,
                     imageHeight: imageHeight,
-                    targetSpace: targetCoordinateSpace
+                    targetSpace: targetCoordinateSpace,
+                    calibration: calibration
                 ) {
                     extracted.append(converted)
                     consumedCompoundIDs.insert(compound.instanceID)
@@ -717,7 +1130,8 @@ public enum DICOMAnnotationConverter {
                     primaryRef: primaryRef,
                     imageWidth: imageWidth,
                     imageHeight: imageHeight,
-                    targetSpace: targetCoordinateSpace
+                    targetSpace: targetCoordinateSpace,
+                    calibration: calibration
                 ) {
                     extracted.append(converted)
                 }
@@ -1243,7 +1657,8 @@ public enum DICOMAnnotationConverter {
         primaryRef: ReferencedImage?,
         imageWidth: Int,
         imageHeight: Int,
-        targetSpace: DICOMAnnotationCoordinateSpace
+        targetSpace: DICOMAnnotationCoordinateSpace,
+        calibration: DICOMImageCalibration? = nil
     ) -> DICOMAnnotation? {
         let units: AnnotationUnits = compound.units == .display ? .display : .pixel
         let pts = convertPoints(
@@ -1278,6 +1693,21 @@ public enum DICOMAnnotationConverter {
             )
         case .ruler, .axis, .rangeline:
             guard pts.count >= 2 else { return nil }
+            let parsedLabel = DICOMAnnotationLabelParser.parse(label)
+            let p0Px = pts[0].toPixel(space: targetSpace, imageWidth: imageWidth, imageHeight: imageHeight)
+            let p1Px = pts[1].toPixel(space: targetSpace, imageWidth: imageWidth, imageHeight: imageHeight)
+            var rulerMeasurements: [DICOMAnnotationMeasurement] = []
+            let resolvedConcept = parsedLabel.measurementConcept ?? parsedLabel.measurement?.concept ?? SNOMEDCode.length.concept
+            if let cal = calibration, cal.isCalibrated,
+               let distMM = cal.distanceMM(fromColumn: p0Px.column, row: p0Px.row, toColumn: p1Px.column, row: p1Px.row) {
+                rulerMeasurements = [DICOMAnnotationMeasurement(
+                    concept: resolvedConcept,
+                    value: distMM,
+                    units: CodedConcept(codeValue: "mm", codingSchemeDesignator: "UCUM", codeMeaning: "millimeter")
+                )]
+            } else if let m = parsedLabel.measurement {
+                rulerMeasurements = [m]
+            }
             return DICOMAnnotation(
                 kind: .ruler,
                 coordinateSpace: targetSpace,
@@ -1289,7 +1719,12 @@ public enum DICOMAnnotationConverter {
                 layerName: layer,
                 referencedSOPClassUID: primaryRef?.sopClassUID,
                 referencedSOPInstanceUID: primaryRef?.sopInstanceUID,
-                referencedFrameNumbers: primaryRef?.referencedFrameNumbers
+                referencedFrameNumbers: primaryRef?.referencedFrameNumbers,
+                measurements: rulerMeasurements,
+                trackingIdentifier: parsedLabel.trackingIdentifier,
+                finding: parsedLabel.finding,
+                findingSite: parsedLabel.findingSite,
+                laterality: parsedLabel.laterality
             )
         case .rectangle:
             guard pts.count >= 2 else { return nil }
@@ -1364,7 +1799,8 @@ public enum DICOMAnnotationConverter {
         primaryRef: ReferencedImage?,
         imageWidth: Int,
         imageHeight: Int,
-        targetSpace: DICOMAnnotationCoordinateSpace
+        targetSpace: DICOMAnnotationCoordinateSpace,
+        calibration: DICOMImageCalibration? = nil
     ) -> DICOMAnnotation? {
         let pts = convertPoints(
             object.data,
@@ -1392,6 +1828,25 @@ public enum DICOMAnnotationConverter {
             kind = .ellipse
         }
 
+        var measurements: [DICOMAnnotationMeasurement] = []
+        var trackingID: String? = nil
+        if kind == .angle, pts.count == 3 {
+            let parsedAngle = DICOMAnnotationLabelParser.parse(
+                matchedAngleText ?? "",
+                defaultConcept: CodedConcept(codeValue: "364499001", scheme: .SCT, codeMeaning: "Angle")
+            )
+            trackingID = parsedAngle.trackingIdentifier
+            if let m = parsedAngle.measurement {
+                measurements = [m]
+            } else {
+                let p0 = pts[0].toPixel(space: targetSpace, imageWidth: imageWidth, imageHeight: imageHeight)
+                let p1 = pts[1].toPixel(space: targetSpace, imageWidth: imageWidth, imageHeight: imageHeight)
+                let p2 = pts[2].toPixel(space: targetSpace, imageWidth: imageWidth, imageHeight: imageHeight)
+                let deg = (calibration ?? .uncalibrated).angleDegrees(vertex: p1, ray1: p0, ray2: p2)
+                measurements = [.angleDegrees(deg)]
+            }
+        }
+
         return DICOMAnnotation(
             kind: kind,
             coordinateSpace: targetSpace,
@@ -1404,7 +1859,9 @@ public enum DICOMAnnotationConverter {
             layerName: layer,
             referencedSOPClassUID: primaryRef?.sopClassUID,
             referencedSOPInstanceUID: primaryRef?.sopInstanceUID,
-            referencedFrameNumbers: primaryRef?.referencedFrameNumbers
+            referencedFrameNumbers: primaryRef?.referencedFrameNumbers,
+            measurements: measurements,
+            trackingIdentifier: trackingID
         )
     }
 

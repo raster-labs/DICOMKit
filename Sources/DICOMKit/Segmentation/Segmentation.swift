@@ -362,6 +362,10 @@ public struct Segment: Sendable, Hashable, Identifiable {
     /// Segmented Property Type Code Sequence (0062,000F) Item (CID 7151), e.g. Liver, Tumor.
     /// Type 1 (Table C.8.20-4); `Segmentation.buildDataSet(pixelData:)` throws when `nil`.
     public let type: CodedConcept?
+
+    /// Segmented Property Type Modifier Code Sequence (0062,0011) Item (CID 244 Laterality, etc.)
+    /// nested inside Segmented Property Type Code Sequence (0062,000F) (PS3.3 Table C.8.20-4).
+    public let typeModifier: CodedConcept?
     
     /// Anatomic Region Sequence
     public let anatomicRegion: CodedConcept?
@@ -390,6 +394,7 @@ public struct Segment: Sendable, Hashable, Identifiable {
         segmentAlgorithmName: String? = nil,
         category: CodedConcept? = nil,
         type: CodedConcept? = nil,
+        typeModifier: CodedConcept? = nil,
         anatomicRegion: CodedConcept? = nil,
         anatomicRegionModifier: CodedConcept? = nil,
         recommendedDisplayCIELabValue: CIELabColor? = nil,
@@ -403,6 +408,7 @@ public struct Segment: Sendable, Hashable, Identifiable {
         self.segmentAlgorithmName = segmentAlgorithmName
         self.category = category
         self.type = type
+        self.typeModifier = typeModifier
         self.anatomicRegion = anatomicRegion
         self.anatomicRegionModifier = anatomicRegionModifier
         self.recommendedDisplayCIELabValue = recommendedDisplayCIELabValue

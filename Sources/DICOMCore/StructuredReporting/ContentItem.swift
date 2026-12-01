@@ -346,6 +346,18 @@ public struct ImageReference: Sendable, Equatable, Hashable {
             realWorldValueMappingReference: realWorldValueMappingReference
         )
     }
+
+    /// Returns a copy of this image reference with the given Referenced Segment Numbers `(0062,000B)` attached.
+    public func withSegmentNumbers(_ segmentNumbers: [Int]?) -> ImageReference {
+        ImageReference(
+            sopReference: sopReference,
+            frameNumbers: frameNumbers,
+            segmentNumbers: segmentNumbers,
+            purposeOfReference: purposeOfReference,
+            presentationStateReference: presentationStateReference,
+            realWorldValueMappingReference: realWorldValueMappingReference
+        )
+    }
 }
 
 /// One (M,C) pair of Referenced Waveform Channels (0040,A0B0) (PS3.3 2026a C.18.5.1.1):

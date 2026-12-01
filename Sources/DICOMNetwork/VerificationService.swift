@@ -1,4 +1,6 @@
 import Foundation
+import DICOMCore
+import DICOMDictionary
 // NEMA-verified: 2026a, checked 2026-09-28 — C-ECHO fields per PS3.7 2026a Table 9.3-12/9.3-13; Verification SOP Class and the two transfer syntax UIDs registered in PS3.6 2026a Table A-1 (Scripts/diff_network.py)
 
 // MARK: - SOP Class UIDs
@@ -22,6 +24,298 @@ public let implicitVRLittleEndianTransferSyntaxUID = "1.2.840.10008.1.2"
 /// Commonly supported transfer syntax.
 public let explicitVRLittleEndianTransferSyntaxUID = "1.2.840.10008.1.2.1"
 
+// MARK: - Presentation Context Probing
+
+/// Errors thrown while resolving or validating a ``PresentationContextProbe``.
+public enum PresentationContextProbeError: Error, LocalizedError, Sendable, Equatable {
+    /// `--transfer-syntax` was specified without `--sop-class`.
+    case transferSyntaxRequiresSOPClass
+    /// `--sop-class` contained multiple values (only a single SOP Class is allowed).
+    case multipleSOPClassesNotAllowed(String)
+    /// `--sop-class` could not be resolved as a PS3.6 SOP Class Keyword or valid DICOM UID.
+    case invalidSOPClass(String)
+    /// A token in `--transfer-syntax` was not recognized by ``TransferSyntax/parse(_:)``.
+    case unknownTransferSyntax(String)
+    /// More than 127 Transfer Syntaxes were requested (PS3.8 §9.3.2.2 allows 128 PCs total, with PC 1 reserved for Verification).
+    case tooManyTransferSyntaxes(count: Int, max: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .transferSyntaxRequiresSOPClass:
+            return "--transfer-syntax cannot be used without --sop-class"
+        case .multipleSOPClassesNotAllowed(let value):
+            return "--sop-class accepts only a single SOP Class UID or PS3.6 Keyword (got '\(value)')"
+        case .invalidSOPClass(let value):
+            return "Invalid or unrecognized SOP Class '\(value)'. Provide a DICOM SOP Class UID (e.g. 1.2.840.10008.5.1.4.1.1.2) or PS3.6 Keyword (e.g. CTImageStorage)."
+        case .unknownTransferSyntax(let value):
+            let available = TransferSyntax.negotiableImageTokens.joined(separator: ", ")
+            return "Unknown transfer syntax '\(value)'. Use 'all', a DICOM UID, or one of: \(available)"
+        case .tooManyTransferSyntaxes(let count, let max):
+            return "Too many transfer syntaxes (\(count)); DICOM PS3.8 allows at most \(max) probed transfer syntaxes per association alongside Verification."
+        }
+    }
+}
+
+/// Request to probe a single SOP Class against one or more Transfer Syntaxes
+/// during C-ECHO association negotiation.
+///
+/// Each Transfer Syntax is proposed in its own Presentation Context (PS3.8 §9.3.2.2)
+/// so the remote SCP reports an explicit acceptance or rejection reason (PS3.8 Table 9-18)
+/// for every individual Transfer Syntax.
+public struct PresentationContextProbe: Sendable, Hashable {
+    /// Maximum number of Transfer Syntaxes that fit in one C-ECHO association
+    /// (PS3.8 §9.3.2.2 allows 128 odd PC IDs `1, 3, ..., 255`; PC `1` is reserved for Verification).
+    public static let maxTransferSyntaxesPerAssociation = 127
+
+    /// Default Transfer Syntaxes probed when `--transfer-syntax` is omitted or `"all"`.
+    public static var defaultTransferSyntaxes: [TransferSyntax] {
+        TransferSyntax.negotiableImageSyntaxTokens.map(\.syntax)
+    }
+
+    /// Standard Storage SOP Classes available in DICOMKit (derived from PS3.4 Table B.5-1
+    /// via ``StorageSOPClass/allUIDs`` and ``UIDDictionary``), in negotiation priority order.
+    public static var availableStorageSOPClasses: [(uid: String, keyword: String, name: String)] {
+        StorageSOPClass.allUIDs.map { uid in
+            if let entry = UIDDictionary.lookup(uid: uid) {
+                let keyword = entry.keyword.isEmpty ? uid : entry.keyword
+                return (uid: uid, keyword: keyword, name: entry.name)
+            }
+            return (uid: uid, keyword: uid, name: uid)
+        }
+    }
+
+    /// PS3.6 Keywords for all DICOMKit Storage SOP Classes in negotiation priority order.
+    public static var storageSOPClassKeywords: [String] {
+        availableStorageSOPClasses.map(\.keyword)
+    }
+
+    /// The resolved SOP Class UID (Abstract Syntax) to probe.
+    public let sopClassUID: String
+
+    /// Human-readable SOP Class name from PS3.6 ``UIDDictionary``, if known.
+    public let sopClassName: String?
+
+    /// Ordered, deduplicated Transfer Syntaxes to propose (one Presentation Context each).
+    public let transferSyntaxes: [TransferSyntax]
+
+    /// Creates a presentation context probe directly.
+    public init(
+        sopClassUID: String,
+        sopClassName: String? = nil,
+        transferSyntaxes: [TransferSyntax] = PresentationContextProbe.defaultTransferSyntaxes
+    ) throws {
+        guard !sopClassUID.isEmpty else {
+            throw PresentationContextProbeError.invalidSOPClass(sopClassUID)
+        }
+        guard transferSyntaxes.count <= Self.maxTransferSyntaxesPerAssociation else {
+            throw PresentationContextProbeError.tooManyTransferSyntaxes(
+                count: transferSyntaxes.count,
+                max: Self.maxTransferSyntaxesPerAssociation
+            )
+        }
+        self.sopClassUID = sopClassUID
+        self.sopClassName = sopClassName
+        self.transferSyntaxes = transferSyntaxes
+    }
+
+    /// Shared resolver/validator used by both the `dicom-echo` CLI and DICOMStudio.
+    ///
+    /// - Parameters:
+    ///   - sopClass: Optional single SOP Class UID or PS3.6 Keyword (e.g. `CTImageStorage`).
+    ///   - transferSyntax: Optional single token/UID, comma-separated list, or `"all"`.
+    ///     Must be `nil`/empty when `sopClass` is `nil`/empty. Defaults to `"all"` (all 20
+    ///     ``TransferSyntax/negotiableImageSyntaxTokens``) when `sopClass` is provided.
+    /// - Returns: A validated ``PresentationContextProbe``, or `nil` when neither option was provided.
+    public static func resolve(
+        sopClass: String?,
+        transferSyntax: String?
+    ) throws -> PresentationContextProbe? {
+        let trimmedSOP = sopClass?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTS = transferSyntax?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if trimmedSOP.isEmpty {
+            if !trimmedTS.isEmpty {
+                throw PresentationContextProbeError.transferSyntaxRequiresSOPClass
+            }
+            return nil
+        }
+
+        // Enforce single value for --sop-class
+        if trimmedSOP.contains(",") || trimmedSOP.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            throw PresentationContextProbeError.multipleSOPClassesNotAllowed(trimmedSOP)
+        }
+
+        // Resolve SOP Class via UIDDictionary (UID or PS3.6 Keyword) or valid custom DICOM UID
+        let resolvedSOPUID: String
+        let resolvedSOPName: String?
+
+        if let entry = UIDDictionary.lookup(uid: trimmedSOP) {
+            guard entry.type == .sopClass || entry.type == .metaSOPClass else {
+                throw PresentationContextProbeError.invalidSOPClass(trimmedSOP)
+            }
+            resolvedSOPUID = entry.uid
+            resolvedSOPName = entry.name
+        } else if let entry = UIDDictionary.lookup(keyword: trimmedSOP)
+            ?? UIDDictionary.sopClasses.first(where: { $0.keyword.caseInsensitiveCompare(trimmedSOP) == .orderedSame }) {
+            guard entry.type == .sopClass || entry.type == .metaSOPClass else {
+                throw PresentationContextProbeError.invalidSOPClass(trimmedSOP)
+            }
+            resolvedSOPUID = entry.uid
+            resolvedSOPName = entry.name
+        } else if let parsedUID = DICOMUniqueIdentifier.parse(trimmedSOP), parsedUID.value.contains(".") {
+            resolvedSOPUID = parsedUID.value
+            resolvedSOPName = nil
+        } else {
+            throw PresentationContextProbeError.invalidSOPClass(trimmedSOP)
+        }
+
+        // Resolve Transfer Syntaxes (default: all 20 negotiable image syntaxes)
+        let resolvedSyntaxes: [TransferSyntax]
+        if trimmedTS.isEmpty || trimmedTS.caseInsensitiveCompare("all") == .orderedSame {
+            resolvedSyntaxes = defaultTransferSyntaxes
+        } else {
+            var seenUIDs = Set<String>()
+            var ordered: [TransferSyntax] = []
+            let rawTokens = trimmedTS.split(separator: ",", omittingEmptySubsequences: false)
+            for rawToken in rawTokens {
+                let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty else {
+                    throw PresentationContextProbeError.unknownTransferSyntax(trimmedTS)
+                }
+                if token.caseInsensitiveCompare("all") == .orderedSame {
+                    for syntax in defaultTransferSyntaxes where seenUIDs.insert(syntax.uid).inserted {
+                        ordered.append(syntax)
+                    }
+                } else if let syntax = TransferSyntax.parse(token) {
+                    if seenUIDs.insert(syntax.uid).inserted {
+                        ordered.append(syntax)
+                    }
+                } else {
+                    throw PresentationContextProbeError.unknownTransferSyntax(token)
+                }
+            }
+            resolvedSyntaxes = ordered
+        }
+
+        return try PresentationContextProbe(
+            sopClassUID: resolvedSOPUID,
+            sopClassName: resolvedSOPName,
+            transferSyntaxes: resolvedSyntaxes
+        )
+    }
+
+    /// Builds one ``PresentationContext`` per Transfer Syntax starting at odd PC ID `3`.
+    /// (PC ID `1` is reserved for Verification SOP Class `1.2.840.10008.1.1`.)
+    func buildPresentationContexts() throws -> [(context: PresentationContext, transferSyntax: TransferSyntax)] {
+        guard transferSyntaxes.count <= Self.maxTransferSyntaxesPerAssociation else {
+            throw PresentationContextProbeError.tooManyTransferSyntaxes(
+                count: transferSyntaxes.count,
+                max: Self.maxTransferSyntaxesPerAssociation
+            )
+        }
+        var pairs: [(PresentationContext, TransferSyntax)] = []
+        pairs.reserveCapacity(transferSyntaxes.count)
+        for (index, syntax) in transferSyntaxes.enumerated() {
+            let pcID = UInt8(3 + index * 2)
+            let context = try PresentationContext(
+                id: pcID,
+                abstractSyntax: sopClassUID,
+                transferSyntaxes: [syntax.uid]
+            )
+            pairs.append((context, syntax))
+        }
+        return pairs
+    }
+
+    /// Evaluates the remote SCP's `A-ASSOCIATE-AC` presentation context responses into
+    /// separate Accepted and Rejected Transfer Syntax lists.
+    func evaluate(
+        proposedPairs: [(context: PresentationContext, transferSyntax: TransferSyntax)],
+        acceptedContexts: [AcceptedPresentationContext]
+    ) -> PresentationContextProbeResult {
+        let responseByID = Dictionary(uniqueKeysWithValues: acceptedContexts.map { ($0.id, $0) })
+        var accepted: [TransferSyntaxProbeEntry] = []
+        var rejected: [TransferSyntaxProbeEntry] = []
+
+        for pair in proposedPairs {
+            let pcID = pair.context.id
+            let response = responseByID[pcID]
+            if let response, response.isAccepted {
+                accepted.append(TransferSyntaxProbeEntry(
+                    transferSyntax: pair.transferSyntax,
+                    presentationContextID: pcID,
+                    result: .acceptance
+                ))
+            } else {
+                rejected.append(TransferSyntaxProbeEntry(
+                    transferSyntax: pair.transferSyntax,
+                    presentationContextID: pcID,
+                    result: response?.result ?? .noReasonProviderRejection
+                ))
+            }
+        }
+
+        return PresentationContextProbeResult(
+            sopClassUID: sopClassUID,
+            sopClassName: sopClassName,
+            accepted: accepted,
+            rejected: rejected
+        )
+    }
+}
+
+/// Negotiation outcome for a single proposed Transfer Syntax in a ``PresentationContextProbe``.
+public struct TransferSyntaxProbeEntry: Sendable, Hashable {
+    /// The Transfer Syntax that was proposed.
+    public let transferSyntax: TransferSyntax
+
+    /// Odd Presentation Context ID used in `A-ASSOCIATE-RQ` / `A-ASSOCIATE-AC`.
+    public let presentationContextID: UInt8
+
+    /// PS3.8 Table 9-18 result/reason reported by the remote SCP.
+    public let result: PresentationContextResult
+
+    public init(
+        transferSyntax: TransferSyntax,
+        presentationContextID: UInt8,
+        result: PresentationContextResult
+    ) {
+        self.transferSyntax = transferSyntax
+        self.presentationContextID = presentationContextID
+        self.result = result
+    }
+}
+
+/// Categorized Accepted vs. Rejected Transfer Syntaxes for a probed SOP Class.
+public struct PresentationContextProbeResult: Sendable, Hashable {
+    /// The probed SOP Class UID.
+    public let sopClassUID: String
+
+    /// Human-readable SOP Class name from PS3.6, if known.
+    public let sopClassName: String?
+
+    /// Transfer Syntaxes accepted by the remote SCP (`result == .acceptance`).
+    public let accepted: [TransferSyntaxProbeEntry]
+
+    /// Transfer Syntaxes rejected by the remote SCP, with PS3.8 Table 9-18 rejection reason.
+    public let rejected: [TransferSyntaxProbeEntry]
+
+    /// Total number of Transfer Syntaxes probed.
+    public var totalProbed: Int { accepted.count + rejected.count }
+
+    public init(
+        sopClassUID: String,
+        sopClassName: String? = nil,
+        accepted: [TransferSyntaxProbeEntry],
+        rejected: [TransferSyntaxProbeEntry]
+    ) {
+        self.sopClassUID = sopClassUID
+        self.sopClassName = sopClassName
+        self.accepted = accepted
+        self.rejected = rejected
+    }
+}
+
 // MARK: - Verification Result
 
 /// Result of a DICOM verification operation (C-ECHO)
@@ -37,18 +331,23 @@ public struct VerificationResult: Sendable, Hashable {
     
     /// The remote Application Entity title
     public let remoteAETitle: String
+
+    /// Optional Presentation Context probe result when a SOP Class probe was requested
+    public let probeResult: PresentationContextProbeResult?
     
     /// Creates a verification result
     public init(
         success: Bool,
         status: DIMSEStatus,
         roundTripTime: TimeInterval,
-        remoteAETitle: String
+        remoteAETitle: String,
+        probeResult: PresentationContextProbeResult? = nil
     ) {
         self.success = success
         self.status = status
         self.roundTripTime = roundTripTime
         self.remoteAETitle = remoteAETitle
+        self.probeResult = probeResult
     }
 }
 
@@ -380,6 +679,36 @@ public enum DICOMVerificationService {
         calledAE: String,
         timeout: TimeInterval = 30
     ) async throws -> VerificationResult {
+        try await echo(
+            host: host,
+            port: port,
+            callingAE: callingAE,
+            calledAE: calledAE,
+            timeout: timeout,
+            probe: nil
+        )
+    }
+
+    /// Performs a C-ECHO operation with an optional SOP Class / Transfer Syntax
+    /// presentation context probe and returns detailed results.
+    ///
+    /// - Parameters:
+    ///   - host: The remote host address (IP or hostname)
+    ///   - port: The remote port number (default: 104)
+    ///   - callingAE: The local Application Entity title
+    ///   - calledAE: The remote Application Entity title
+    ///   - timeout: Connection timeout in seconds (default: 30)
+    ///   - probe: Optional SOP Class / Transfer Syntax presentation context probe
+    /// - Returns: A `VerificationResult` with detailed information and optional `probeResult`
+    /// - Throws: `DICOMNetworkError` for connection or protocol errors
+    public static func echo(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        callingAE: String,
+        calledAE: String,
+        timeout: TimeInterval = 30,
+        probe: PresentationContextProbe?
+    ) async throws -> VerificationResult {
         let callingAETitle = try AETitle(callingAE)
         let calledAETitle = try AETitle(calledAE)
         
@@ -390,7 +719,8 @@ public enum DICOMVerificationService {
                 callingAETitle: callingAETitle,
                 calledAETitle: calledAETitle,
                 timeout: timeout
-            )
+            ),
+            probe: probe
         )
     }
     
@@ -407,6 +737,30 @@ public enum DICOMVerificationService {
         port: UInt16 = dicomDefaultPort,
         configuration: VerificationConfiguration
     ) async throws -> VerificationResult {
+        try await echo(
+            host: host,
+            port: port,
+            configuration: configuration,
+            probe: nil
+        )
+    }
+
+    /// Performs a C-ECHO operation with full configuration and an optional
+    /// SOP Class / Transfer Syntax presentation context probe.
+    ///
+    /// - Parameters:
+    ///   - host: The remote host address (IP or hostname)
+    ///   - port: The remote port number (default: 104)
+    ///   - configuration: The verification configuration
+    ///   - probe: Optional SOP Class / Transfer Syntax presentation context probe
+    /// - Returns: A `VerificationResult` with detailed information and optional `probeResult`
+    /// - Throws: `DICOMNetworkError` for connection or protocol errors
+    public static func echo(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: VerificationConfiguration,
+        probe: PresentationContextProbe?
+    ) async throws -> VerificationResult {
         let startTime = Date()
         
         // Create association configuration
@@ -415,8 +769,8 @@ public enum DICOMVerificationService {
         // Create association
         let association = Association(configuration: associationConfig)
         
-        // Create presentation context for Verification SOP Class
-        let presentationContext = try PresentationContext(
+        // Create presentation context for Verification SOP Class (always PC ID 1)
+        let verificationContext = try PresentationContext(
             id: 1,
             abstractSyntax: verificationSOPClassUID,
             transferSyntaxes: [
@@ -424,16 +778,25 @@ public enum DICOMVerificationService {
                 implicitVRLittleEndianTransferSyntaxUID
             ]
         )
+
+        var proposedContexts: [PresentationContext] = [verificationContext]
+        let probePairs = try probe?.buildPresentationContexts() ?? []
+        proposedContexts.append(contentsOf: probePairs.map(\.context))
         
         do {
             // Establish association
-            let negotiated = try await association.request(presentationContexts: [presentationContext])
+            let negotiated = try await association.request(presentationContexts: proposedContexts)
             
             // Verify that the Verification SOP Class was accepted
             guard negotiated.isContextAccepted(1) else {
                 try await association.abort()
                 throw DICOMNetworkError.sopClassNotSupported(verificationSOPClassUID)
             }
+
+            let probeResult = probe?.evaluate(
+                proposedPairs: probePairs,
+                acceptedContexts: negotiated.acceptedPresentationContexts
+            )
             
             // Send C-ECHO request
             let response = try await performCEcho(
@@ -452,7 +815,8 @@ public enum DICOMVerificationService {
                 success: response.status.isSuccess,
                 status: response.status,
                 roundTripTime: roundTripTime,
-                remoteAETitle: configuration.calledAETitle.value
+                remoteAETitle: configuration.calledAETitle.value,
+                probeResult: probeResult
             )
             
         } catch {

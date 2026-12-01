@@ -321,4 +321,296 @@ final class VerificationServiceTests: XCTestCase {
         XCTAssertEqual(echoResponse?.messageIDBeingRespondedTo, 1)
         XCTAssertTrue(echoResponse?.status.isSuccess ?? false)
     }
+
+    // MARK: - PresentationContextProbe Resolution Tests
+
+    func testProbeResolveReturnsNilWhenBothOmitted() throws {
+        XCTAssertNil(try PresentationContextProbe.resolve(sopClass: nil, transferSyntax: nil))
+        XCTAssertNil(try PresentationContextProbe.resolve(sopClass: "  ", transferSyntax: ""))
+    }
+
+    func testProbeResolveRejectsTransferSyntaxWithoutSOPClass() {
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: nil, transferSyntax: "htj2k-lossless")
+        ) { error in
+            XCTAssertEqual(error as? PresentationContextProbeError, .transferSyntaxRequiresSOPClass)
+        }
+    }
+
+    func testProbeResolveSOPClassByKeywordDefaultsToAll20Syntaxes() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage", transferSyntax: nil)
+        )
+        XCTAssertEqual(probe.sopClassUID, "1.2.840.10008.5.1.4.1.1.2")
+        XCTAssertEqual(probe.sopClassName, "CT Image Storage")
+        XCTAssertEqual(probe.transferSyntaxes.count, TransferSyntax.negotiableImageSyntaxTokens.count)
+        XCTAssertEqual(probe.transferSyntaxes, PresentationContextProbe.defaultTransferSyntaxes)
+    }
+
+    func testProbeResolveSOPClassKeywordCaseInsensitiveAndExplicitAll() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(sopClass: "mrImageStorage", transferSyntax: "ALL")
+        )
+        XCTAssertEqual(probe.sopClassUID, "1.2.840.10008.5.1.4.1.1.4")
+        XCTAssertEqual(probe.sopClassName, "MR Image Storage")
+        XCTAssertEqual(probe.transferSyntaxes.count, 20)
+    }
+
+    func testProbeResolveSOPClassByRawUIDWithMultipleSyntaxesAndDedup() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(
+                sopClass: "1.2.840.10008.5.1.4.1.1.2",
+                transferSyntax: "htj2k-lossless, htj2k, htj2k-lossless, 1.2.840.10008.1.2.1"
+            )
+        )
+        XCTAssertEqual(probe.sopClassUID, "1.2.840.10008.5.1.4.1.1.2")
+        XCTAssertEqual(probe.sopClassName, "CT Image Storage")
+        XCTAssertEqual(
+            probe.transferSyntaxes.map(\.uid),
+            [
+                TransferSyntax.htj2kLossless.uid,
+                TransferSyntax.htj2kLossy.uid,
+                TransferSyntax.explicitVRLittleEndian.uid
+            ]
+        )
+    }
+
+    func testProbeResolveAllowsPrivateValidSOPClassUID() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(
+                sopClass: "1.2.826.0.1.3680043.9.9999.1",
+                transferSyntax: "explicit-vr-le"
+            )
+        )
+        XCTAssertEqual(probe.sopClassUID, "1.2.826.0.1.3680043.9.9999.1")
+        XCTAssertNil(probe.sopClassName)
+        XCTAssertEqual(probe.transferSyntaxes, [.explicitVRLittleEndian])
+    }
+
+    func testProbeResolveRejectsMultipleSOPClasses() {
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage,MRImageStorage", transferSyntax: nil)
+        ) { error in
+            XCTAssertEqual(
+                error as? PresentationContextProbeError,
+                .multipleSOPClassesNotAllowed("CTImageStorage,MRImageStorage")
+            )
+        }
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage MRImageStorage", transferSyntax: nil)
+        ) { error in
+            XCTAssertEqual(
+                error as? PresentationContextProbeError,
+                .multipleSOPClassesNotAllowed("CTImageStorage MRImageStorage")
+            )
+        }
+    }
+
+    func testProbeResolveRejectsInvalidSOPClassAndTransferSyntaxUIDAsSOPClass() {
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: "NotAValidSOP", transferSyntax: nil)
+        ) { error in
+            XCTAssertEqual(error as? PresentationContextProbeError, .invalidSOPClass("NotAValidSOP"))
+        }
+        // Transfer Syntax UID should not be accepted as a SOP Class
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: "1.2.840.10008.1.2.1", transferSyntax: nil)
+        ) { error in
+            XCTAssertEqual(error as? PresentationContextProbeError, .invalidSOPClass("1.2.840.10008.1.2.1"))
+        }
+    }
+
+    func testProbeResolveRejectsUnknownOrEmptyTransferSyntaxToken() {
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage", transferSyntax: "not-a-ts")
+        ) { error in
+            XCTAssertEqual(error as? PresentationContextProbeError, .unknownTransferSyntax("not-a-ts"))
+        }
+        XCTAssertThrowsError(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage", transferSyntax: "htj2k,")
+        ) { error in
+            XCTAssertEqual(error as? PresentationContextProbeError, .unknownTransferSyntax("htj2k,"))
+        }
+    }
+
+    func testProbeBuildPresentationContextsUsesOddIDsStartingAt3() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(
+                sopClass: "CTImageStorage",
+                transferSyntax: "explicit-vr-le,htj2k-lossless,htj2k"
+            )
+        )
+        let pairs = try probe.buildPresentationContexts()
+        XCTAssertEqual(pairs.map(\.context.id), [3, 5, 7])
+        XCTAssertEqual(pairs.map(\.context.abstractSyntax), Array(repeating: "1.2.840.10008.5.1.4.1.1.2", count: 3))
+        XCTAssertEqual(pairs.map(\.context.transferSyntaxes), [
+            [TransferSyntax.explicitVRLittleEndian.uid],
+            [TransferSyntax.htj2kLossless.uid],
+            [TransferSyntax.htj2kLossy.uid]
+        ])
+    }
+
+    func testProbeEvaluateSeparatesAcceptedAndRejected() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(
+                sopClass: "CTImageStorage",
+                transferSyntax: "explicit-vr-le,htj2k-lossless,htj2k"
+            )
+        )
+        let pairs = try probe.buildPresentationContexts()
+        let acceptedContexts = [
+            AcceptedPresentationContext(id: 1, result: .acceptance, transferSyntax: explicitVRLittleEndianTransferSyntaxUID),
+            AcceptedPresentationContext(id: 3, result: .acceptance, transferSyntax: TransferSyntax.explicitVRLittleEndian.uid),
+            AcceptedPresentationContext(id: 5, result: .transferSyntaxesNotSupported, transferSyntax: nil),
+            AcceptedPresentationContext(id: 7, result: .abstractSyntaxNotSupported, transferSyntax: nil)
+        ]
+
+        let result = probe.evaluate(proposedPairs: pairs, acceptedContexts: acceptedContexts)
+        XCTAssertEqual(result.sopClassUID, "1.2.840.10008.5.1.4.1.1.2")
+        XCTAssertEqual(result.sopClassName, "CT Image Storage")
+        XCTAssertEqual(result.totalProbed, 3)
+        XCTAssertEqual(result.accepted.map(\.transferSyntax), [.explicitVRLittleEndian])
+        XCTAssertEqual(result.rejected.map(\.transferSyntax), [.htj2kLossless, .htj2kLossy])
+        XCTAssertEqual(result.rejected.map(\.result), [.transferSyntaxesNotSupported, .abstractSyntaxNotSupported])
+    }
+
+    // MARK: - NetworkConsole Probe Formatting Tests
+
+    func testNetworkConsoleEchoProbeResultMixedAcceptedAndRejected() {
+        let probeResult = PresentationContextProbeResult(
+            sopClassUID: "1.2.840.10008.5.1.4.1.1.2",
+            sopClassName: "CT Image Storage",
+            accepted: [
+                TransferSyntaxProbeEntry(
+                    transferSyntax: .explicitVRLittleEndian,
+                    presentationContextID: 3,
+                    result: .acceptance
+                )
+            ],
+            rejected: [
+                TransferSyntaxProbeEntry(
+                    transferSyntax: .htj2kLossless,
+                    presentationContextID: 5,
+                    result: .transferSyntaxesNotSupported
+                )
+            ]
+        )
+
+        let formatted = NetworkConsole.echoProbeResult(probeResult)
+        XCTAssertTrue(formatted.contains("SOP Class: CT Image Storage (1.2.840.10008.5.1.4.1.1.2)"))
+        XCTAssertTrue(formatted.contains("Accepted Transfer Syntaxes (1/2):"))
+        XCTAssertTrue(formatted.contains("Explicit VR Little Endian (1.2.840.10008.1.2.1)"))
+        XCTAssertTrue(formatted.contains("Rejected Transfer Syntaxes (1/2):"))
+        XCTAssertTrue(formatted.contains("1.2.840.10008.1.2.4.201"))
+        XCTAssertTrue(formatted.contains("Transfer Syntaxes Not Supported"))
+    }
+
+    func testNetworkConsoleEchoProbeResultEmptyBucketsShowNone() {
+        let allAccepted = PresentationContextProbeResult(
+            sopClassUID: "1.2.840.10008.5.1.4.1.1.2",
+            sopClassName: "CT Image Storage",
+            accepted: [
+                TransferSyntaxProbeEntry(transferSyntax: .explicitVRLittleEndian, presentationContextID: 3, result: .acceptance)
+            ],
+            rejected: []
+        )
+        let formattedAccepted = NetworkConsole.echoProbeResult(allAccepted)
+        XCTAssertTrue(formattedAccepted.contains("Rejected Transfer Syntaxes (0/1):\n    (none)\n"))
+
+        let allRejected = PresentationContextProbeResult(
+            sopClassUID: "1.2.840.10008.5.1.4.1.1.2",
+            sopClassName: nil,
+            accepted: [],
+            rejected: [
+                TransferSyntaxProbeEntry(transferSyntax: .htj2kLossless, presentationContextID: 3, result: .abstractSyntaxNotSupported)
+            ]
+        )
+        let formattedRejected = NetworkConsole.echoProbeResult(allRejected)
+        XCTAssertTrue(formattedRejected.contains("Accepted Transfer Syntaxes (0/1):\n    (none)\n"))
+        XCTAssertTrue(formattedRejected.contains("SOP Class: 1.2.840.10008.5.1.4.1.1.2\n"))
+    }
+
+    func testNetworkConsoleEchoHeaderIncludesProbeSummary() throws {
+        let probe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage", transferSyntax: "htj2k-lossless,htj2k")
+        )
+        let header = NetworkConsole.echoHeader(
+            host: "pacs.local", port: 11112,
+            callingAE: "TEST_SCU", calledAE: "PACS_SCP",
+            timeout: 30, count: 1,
+            probe: probe
+        )
+        XCTAssertTrue(header.contains("CT Image Storage (1.2.840.10008.5.1.4.1.1.2)"))
+        XCTAssertTrue(header.contains("2 proposed"))
+    }
+
+    // MARK: - Live Loopback Presentation Context Probe Tests
+
+    #if canImport(Network)
+    func testLoopbackCEchoProbesAcceptedAndRejectedTransferSyntaxes() async throws {
+        let port: UInt16 = 19211
+        let config = StorageSCPConfiguration(
+            aeTitle: AETitle("PROBE_SCP"),
+            port: port,
+            acceptedSOPClasses: [
+                verificationSOPClassUID,
+                "1.2.840.10008.5.1.4.1.1.2" // CT Image Storage only
+            ],
+            acceptedTransferSyntaxes: [
+                explicitVRLittleEndianTransferSyntaxUID,
+                implicitVRLittleEndianTransferSyntaxUID
+            ]
+        )
+        let server = DICOMStorageServer(
+            configuration: config,
+            delegate: DefaultStorageHandler(storageDirectory: FileManager.default.temporaryDirectory)
+        )
+        try await server.start()
+        defer { Task { await server.stop() } }
+        try await Task.sleep(for: .milliseconds(200))
+
+        // 1. Supported SOP Class (CTImageStorage) with default "all" (20 syntaxes)
+        let ctProbe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(sopClass: "CTImageStorage", transferSyntax: nil)
+        )
+        let ctResult = try await DICOMVerificationService.echo(
+            host: "127.0.0.1",
+            port: port,
+            callingAE: "PROBE_SCU",
+            calledAE: "PROBE_SCP",
+            timeout: 10,
+            probe: ctProbe
+        )
+        XCTAssertTrue(ctResult.success)
+        let ctProbeResult = try XCTUnwrap(ctResult.probeResult)
+        XCTAssertEqual(ctProbeResult.totalProbed, 20)
+        XCTAssertEqual(
+            Set(ctProbeResult.accepted.map(\.transferSyntax.uid)),
+            Set([explicitVRLittleEndianTransferSyntaxUID, implicitVRLittleEndianTransferSyntaxUID])
+        )
+        XCTAssertEqual(ctProbeResult.rejected.count, 18)
+        XCTAssertTrue(ctProbeResult.rejected.contains { $0.transferSyntax == .htj2kLossless })
+        XCTAssertTrue(ctProbeResult.rejected.allSatisfy { $0.result == .transferSyntaxesNotSupported })
+
+        // 2. Unsupported SOP Class (MRImageStorage) — C-ECHO still succeeds; TS rejected as abstractSyntaxNotSupported
+        let mrProbe = try XCTUnwrap(
+            try PresentationContextProbe.resolve(sopClass: "MRImageStorage", transferSyntax: "explicit-vr-le,htj2k-lossless")
+        )
+        let mrResult = try await DICOMVerificationService.echo(
+            host: "127.0.0.1",
+            port: port,
+            callingAE: "PROBE_SCU",
+            calledAE: "PROBE_SCP",
+            timeout: 10,
+            probe: mrProbe
+        )
+        XCTAssertTrue(mrResult.success)
+        let mrProbeResult = try XCTUnwrap(mrResult.probeResult)
+        XCTAssertTrue(mrProbeResult.accepted.isEmpty)
+        XCTAssertEqual(mrProbeResult.rejected.count, 2)
+        XCTAssertTrue(mrProbeResult.rejected.allSatisfy { $0.result == .abstractSyntaxNotSupported })
+
+        await server.stop()
+    }
+    #endif
 }

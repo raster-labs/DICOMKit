@@ -246,43 +246,95 @@ public struct ViewerStructuredReportComposerView: View {
     }
 
     private var measurementsSection: some View {
-        Section("Quantitative Measurements & Drawn ROIs") {
+        Section("Quantitative Anatomical Measurements & Drawn ROIs (TID 1500 / TID 1501)") {
             Toggle(
-                "Include arrows and text annotations drawn on the image",
+                "Include measurements, arrows, and text annotations drawn on the image",
                 isOn: $viewModel.clinicalSRDraft.includeDrawnAnnotations
             )
 
             ForEach($viewModel.clinicalSRDraft.measurements) { $entry in
-                HStack(spacing: 8) {
-                    TextField("Label (e.g. RUL Nodule)", text: $entry.label)
-                        .frame(minWidth: 140)
-                    TextField("Value", value: $entry.value, format: .number)
-                        .frame(width: 90)
-                    Picker("Unit", selection: $entry.unit) {
-                        ForEach(ClinicalSRMeasurementUnit.allCases) { unit in
-                            Text(unit.displayName).tag(unit)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        TextField("Tracking ID (e.g. Left Kidney, Liver Lesion)", text: $entry.label)
+                            .frame(minWidth: 160)
+                        TextField("Value", value: $entry.value, format: .number)
+                            .frame(width: 85)
+                        Picker("Unit", selection: $entry.unit) {
+                            ForEach(ClinicalSRMeasurementUnit.allCases) { unit in
+                                Text(unit.displayName).tag(unit)
+                            }
                         }
-                    }
-                    .labelsHidden()
-                    .frame(width: 150)
+                        .labelsHidden()
+                        .frame(width: 145)
 
-                    Button(role: .destructive) {
-                        viewModel.clinicalSRDraft.measurements.removeAll { $0.id == entry.id }
-                    } label: {
-                        Image(systemName: "trash")
+                        Button(role: .destructive) {
+                            viewModel.clinicalSRDraft.measurements.removeAll { $0.id == entry.id }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove measurement")
                     }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Remove measurement")
+
+                    HStack(spacing: 8) {
+                        Picker("Concept", selection: $entry.measurementConcept) {
+                            Text("Concept: Auto").tag(Optional<DICOMCore.CodedConcept>.none)
+                            ForEach(DICOMCore.SRClinicalCatalog.measurementConcepts) { item in
+                                Text(item.displayName).tag(Optional(item.concept))
+                            }
+                        }
+                        .frame(maxWidth: 185)
+
+                        Picker("Anatomy", selection: $entry.findingSite) {
+                            Text("Site: Auto/None").tag(Optional<DICOMCore.CodedConcept>.none)
+                            ForEach(DICOMCore.SRClinicalCatalog.anatomicSites) { site in
+                                Text(site.displayName).tag(Optional(site.concept))
+                            }
+                        }
+                        .frame(maxWidth: 185)
+
+                        Picker("Laterality", selection: $entry.laterality) {
+                            Text("Side: Auto/None").tag(Optional<DICOMCore.CodedConcept>.none)
+                            ForEach(DICOMCore.SRClinicalCatalog.lateralities) { lat in
+                                Text(lat.displayName).tag(Optional(lat.concept))
+                            }
+                        }
+                        .frame(maxWidth: 155)
+
+                        Picker("Finding", selection: $entry.finding) {
+                            Text("Finding: None").tag(Optional<DICOMCore.CodedConcept>.none)
+                            ForEach(DICOMCore.SRClinicalCatalog.findingTypes) { f in
+                                Text(f.displayName).tag(Optional(f.concept))
+                            }
+                        }
+                        .frame(maxWidth: 165)
+                    }
+                    .font(.caption)
                 }
+                .padding(.vertical, 2)
             }
 
-            Button {
-                let nextIndex = viewModel.clinicalSRDraft.measurements.count + 1
-                viewModel.clinicalSRDraft.measurements.append(
-                    ClinicalSRMeasurementEntry(label: "Measurement \(nextIndex)", value: 10.0, unit: .millimeter)
-                )
-            } label: {
-                Label("Add Quantitative Measurement", systemImage: "plus.circle")
+            HStack(spacing: 12) {
+                Button {
+                    let nextIndex = viewModel.clinicalSRDraft.measurements.count + 1
+                    viewModel.clinicalSRDraft.measurements.append(
+                        ClinicalSRMeasurementEntry(label: "Measurement \(nextIndex)", value: 10.0, unit: .millimeter)
+                    )
+                } label: {
+                    Label("Add Measurement", systemImage: "plus.circle")
+                }
+
+                Menu {
+                    ForEach(DICOMCore.SRClinicalCatalog.anatomicalMeasurementPresets) { preset in
+                        Button(preset.displayName) {
+                            viewModel.clinicalSRDraft.measurements.append(
+                                ClinicalSRMeasurementEntry.fromPreset(preset, value: 10.0)
+                            )
+                        }
+                    }
+                } label: {
+                    Label("Add Anatomical Preset…", systemImage: "anatomical.heart")
+                }
             }
         }
     }

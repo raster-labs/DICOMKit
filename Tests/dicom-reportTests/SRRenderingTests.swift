@@ -272,6 +272,34 @@ final class SRRenderingTests: XCTestCase {
         XCTAssertTrue(md.contains("| Long Axis | 12 | mm |"), md)
         XCTAssertTrue(md.contains("| Distance | 7.25 | mm |"), md)
     }
+
+    func testMeasurementTableAndJSONPreserveBilateralAnatomicalContext() throws {
+        let srDoc = try SharedClinicalSRGenerator.buildTID1500MeasurementReport(
+            measurements: [
+                .leftKidneyLength(86.4),
+                .rightKidneyLength(91.2),
+                .liverLesionDiameter(24.0),
+                .aorticDiameter(18.0)
+            ]
+        )
+        let md = try render(.markdown, srDoc)
+        XCTAssertTrue(md.contains("| Length | 86.4 | mm | Left Kidney | Left Kidney |"), md)
+        XCTAssertTrue(md.contains("| Length | 91.2 | mm | Right Kidney | Right Kidney |"), md)
+        XCTAssertTrue(md.contains("| Diameter | 24 | mm | Liver Lesion | Liver |"), md)
+        XCTAssertTrue(md.contains("| Diameter | 18 | mm | Aorta | Aorta |"), md)
+
+        let text = try render(.text, srDoc)
+        XCTAssertTrue(text.contains("Left Kidney — Length: 86.4 mm"), text)
+        XCTAssertTrue(text.contains("Right Kidney — Length: 91.2 mm"), text)
+
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(render(.json, srDoc).utf8)) as? [String: Any])
+        let jsonMeasurements = try XCTUnwrap(json["measurements"] as? [[String: Any]])
+        XCTAssertEqual(jsonMeasurements.count, 4)
+        XCTAssertEqual(jsonMeasurements[0]["tracking_identifier"] as? String, "Left Kidney")
+        XCTAssertEqual(jsonMeasurements[0]["laterality"] as? String, "Left")
+        XCTAssertEqual(jsonMeasurements[1]["tracking_identifier"] as? String, "Right Kidney")
+        XCTAssertEqual(jsonMeasurements[1]["laterality"] as? String, "Right")
+    }
 }
 
 /// P-REPORT-TEMPLATE and P-REPORT-SUMMARY: `--style` is a styling preset (unknown values are

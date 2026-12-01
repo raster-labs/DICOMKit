@@ -4508,7 +4508,7 @@ always applied, with the standard's retention options (`--retain-dates` /
 
 | Tool | Description | Example |
 |------|-------------|---------|
-| `dicom-echo` | DICOM echo (C-ECHO) verification | `dicom-echo pacs.hospital.org 104` |
+| `dicom-echo` | DICOM echo (C-ECHO) verification & SOP Class / Transfer Syntax presentation context probing | `dicom-echo pacs.hospital.org:11112 --aet DICOMKIT --sop-class CTImageStorage` |
 | `dicom-query` | Query DICOM servers (C-FIND) | `dicom-query --host pacs.local --patient-name "Smith*"` |
 | `dicom-send` | Send DICOM files to servers (C-STORE) | `dicom-send scan.dcm --host pacs.local:104` |
 | `dicom-retrieve` | Retrieve from PACS (C-MOVE/C-GET) | `dicom-retrieve --study-uid 1.2.3...` |
@@ -4673,8 +4673,8 @@ dicom-anon scan.dcm --dry-run
 #### PACS Communication
 
 ```bash
-# Test connectivity
-dicom-echo pacs.hospital.org 104 --calling-aet DICOMKIT
+# Test connectivity & probe supported/rejected Transfer Syntaxes for a SOP Class
+dicom-echo pacs.hospital.org:11112 --aet DICOMKIT --sop-class CTImageStorage --transfer-syntax all
 
 # Query for studies
 dicom-query --host pacs.local --port 104 \

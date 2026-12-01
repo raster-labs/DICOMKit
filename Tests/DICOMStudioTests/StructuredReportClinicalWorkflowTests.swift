@@ -445,6 +445,85 @@ struct StructuredReportClinicalWorkflowTests {
         #expect(publishedFile.dataSet.string(for: .studyDate) == "20261119")
     }
 
+    // MARK: - 6. Viewer-Drawn Length Ruler & Anatomical Presets to TID 1500 SR (Bug #1 Fix)
+
+    @Test("Viewer-drawn length rulers and anatomical presets emit calibrated NUM items, Finding Site, Laterality, and clean Tracking Identifiers")
+    func viewerDrawnLengthRulerAndAnatomicalPresetsEmitConformantTID1500Measurements() throws {
+        let (vm, _, folder) = try makeStudy()
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        // Add Pixel Spacing (0.5\0.5 mm) to the open CT dataset so drawn rulers calibrate in mm
+        if var ds = vm.dicomFile?.dataSet {
+            ds.setString("0.5\\0.5", for: .pixelSpacing, vr: .DS)
+            ds[.rows] = DataElement.uint16(tag: .rows, value: 512)
+            ds[.columns] = DataElement.uint16(tag: .columns, value: 512)
+            vm.dicomFile = DICOMFile.create(
+                dataSet: ds,
+                sopClassUID: "1.2.840.10008.5.1.4.1.1.2",
+                sopInstanceUID: Self.imageSOPUID
+            )
+            if let path = vm.filePath {
+                try? vm.dicomFile?.write().write(to: URL(fileURLWithPath: path))
+            }
+        }
+
+        // Draw a length ruler of 0.3375 * 512 = 172.8 pixels (= 86.4 mm at 0.5 mm/px)
+        let lengthID = vm.addDrawnLengthAnnotation(
+            from: PrintOverlayPoint(x: 0.625, y: 0.2),
+            to: PrintOverlayPoint(x: 0.625, y: 0.5375)
+        )
+        #expect(lengthID != nil)
+
+        // Also add anatomical measurement entries in the SR composer
+        vm.clinicalSRDraft = ClinicalSRDraft()
+        vm.clinicalSRDraft.reportKind = .measurementReportTID1500
+        vm.clinicalSRDraft.titlePreset = .imagingMeasurementReport
+        vm.clinicalSRDraft.includeDrawnAnnotations = true
+        vm.clinicalSRDraft.measurements = [
+            ClinicalSRMeasurementEntry(label: "Left Kidney Length", value: 86.4, unit: .millimeter),
+            ClinicalSRMeasurementEntry(label: "Right Kidney Length", value: 91.2, unit: .millimeter),
+            ClinicalSRMeasurementEntry(label: "Liver Lesion Diameter", value: 24.0, unit: .millimeter),
+            ClinicalSRMeasurementEntry(label: "Aortic Diameter", value: 18.0, unit: .millimeter)
+        ]
+
+        let srData = try vm.exportClinicalStructuredReportData()
+        let parsedFile = try DICOMFile.read(from: srData)
+        let parsedSR = try SRDocumentParser().parse(dataSet: parsedFile.dataSet)
+        let report = try MeasurementReport.extract(from: parsedSR)
+
+        // 4 explicit anatomical groups + 1 drawn ruler group = 5 groups
+        #expect(report.measurementGroups.count == 5)
+
+        let leftKidney = try #require(report.measurementGroups.first { $0.trackingIdentifier == "Left Kidney" })
+        #expect(leftKidney.findingSite?.codeValue == "64033007")
+        #expect(leftKidney.laterality?.codeValue == "7771000")
+        #expect(abs(leftKidney.measurements[0].value - 86.4) < 0.01)
+
+        let rightKidney = try #require(report.measurementGroups.first { $0.trackingIdentifier == "Right Kidney" })
+        #expect(rightKidney.findingSite?.codeValue == "64033007")
+        #expect(rightKidney.laterality?.codeValue == "24028007")
+        #expect(abs(rightKidney.measurements[0].value - 91.2) < 0.01)
+
+        let liverLesion = try #require(report.measurementGroups.first { $0.trackingIdentifier == "Liver Lesion" })
+        #expect(liverLesion.findingType?.codeValue == "52988006")
+        #expect(liverLesion.findingSite?.codeValue == "10200004")
+        #expect(liverLesion.measurements[0].conceptName?.codeValue == "81827009")
+        #expect(abs(liverLesion.measurements[0].value - 24.0) < 0.01)
+
+        let aorta = try #require(report.measurementGroups.first { $0.trackingIdentifier == "Aorta" })
+        #expect(aorta.findingSite?.codeValue == "15825003")
+        #expect(aorta.measurements[0].conceptName?.codeValue == "81827009")
+        #expect(abs(aorta.measurements[0].value - 18.0) < 0.01)
+
+        // Drawn ruler group must have a real NUM item (~86.4 mm) and must NOT have "86.4 mm" as Tracking Identifier!
+        let drawnGroup = try #require(report.measurementGroups.first { $0.trackingIdentifier == "Measurement 1" })
+        #expect(drawnGroup.measurements.count == 1)
+        #expect(abs(drawnGroup.measurements[0].value - 86.4) < 0.1)
+        #expect(drawnGroup.measurements[0].unitConcept?.codeValue == "mm")
+
+        try assertDSR2XMLPassesIfInstalled(data: srData)
+    }
+
     // MARK: - Helper
 
     private func assertDSR2XMLPassesIfInstalled(data: Data) throws {
