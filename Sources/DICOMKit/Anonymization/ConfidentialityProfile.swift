@@ -69,6 +69,12 @@ public enum ConfidentialityProfile {
         /// each Content Item gets the action Table E.3.4-1 gives its Concept Name and Value Type
         /// (``contentItemAction(for:options:)``), and the text kept is cleaned (D159).
         public var cleanStructuredContent: Bool
+        /// Optional pseudonym value written to Patient's Name `(0010,0010)` after PS3.15 scrubbing.
+        /// When `nil`, Table E.1-1's default action (`Z` zero-length) applies.
+        public var patientNameReplacement: String?
+        /// Optional pseudonym value written to Patient ID `(0010,0020)` after PS3.15 scrubbing.
+        /// When `nil`, Table E.1-1's default action (`Z/D` zero-length) applies.
+        public var patientIDReplacement: String?
 
         public init(
             retainLongitudinalTemporal: Bool = false,
@@ -80,7 +86,9 @@ public enum ConfidentialityProfile {
             dateOffsetDays: Int? = nil,
             retainSafePrivate: Bool = false,
             cleanGraphics: Bool = false,
-            cleanStructuredContent: Bool = false
+            cleanStructuredContent: Bool = false,
+            patientNameReplacement: String? = nil,
+            patientIDReplacement: String? = nil
         ) {
             self.retainLongitudinalTemporal = retainLongitudinalTemporal
             self.retainPatientCharacteristics = retainPatientCharacteristics
@@ -92,6 +100,8 @@ public enum ConfidentialityProfile {
             self.retainSafePrivate = retainSafePrivate
             self.cleanGraphics = cleanGraphics
             self.cleanStructuredContent = cleanStructuredContent
+            self.patientNameReplacement = patientNameReplacement
+            self.patientIDReplacement = patientIDReplacement
         }
 
         /// The strict Basic Application Level Confidentiality Profile: every option off.

@@ -1068,6 +1068,15 @@ struct DICOMParser: ~Copyable {
         let valueLength: UInt32
     }
 
+    private mutating func nextTagIsSequenceItemOrDelimiter() -> Bool {
+        guard case .success(let gOpt) = readUInt16(at: offset, byteOrder: .littleEndian),
+              case .success(let eOpt) = readUInt16(at: offset + 2, byteOrder: .littleEndian),
+              let g = gOpt, let e = eOpt else {
+            return false
+        }
+        return g == 0xFFFE && (e == 0xE000 || e == 0xE0DD)
+    }
+
     private mutating func parseImplicitVRElement(byteOrder: ByteOrder) -> DICOMDataElementOutcome {
         var parsingFailure: DICOMParserFailure = .unexpectedEndOfData
         guard let parsedValue1 = parseImplicitVRHeader(byteOrder: byteOrder).takeValue(failure: &parsingFailure) else {
@@ -1075,7 +1084,8 @@ struct DICOMParser: ~Copyable {
         }
         let header = parsedValue1
         if header.vr == .SQ || header.valueLength == 0xFFFFFFFF {
-            return parseSequenceElement(tag: header.tag, vr: header.vr, valueLength: header.valueLength,
+            let effectiveVR: VR = (header.vr == .UN && header.valueLength == 0xFFFFFFFF) ? .SQ : header.vr
+            return parseSequenceElement(tag: header.tag, vr: effectiveVR, valueLength: header.valueLength,
                 isExplicitVR: false, byteOrder: byteOrder)
         }
         return parseLeafValue(header, byteOrder: byteOrder, isImplicitVR: true)
@@ -1088,8 +1098,15 @@ struct DICOMParser: ~Copyable {
         }
         let header = parsedValue1
         if header.vr == .SQ || header.valueLength == 0xFFFFFFFF {
-            return parseSequenceElement(tag: header.tag, vr: header.vr, valueLength: header.valueLength,
-                isExplicitVR: true, byteOrder: byteOrder)
+            // PS3.5 Section 6.2.2 Note 2 (CP-246): undefined-length UN elements carry Implicit VR Little Endian sequence items.
+            let isCP246UN = (header.vr == .UN && header.valueLength == 0xFFFFFFFF)
+            return parseSequenceElement(
+                tag: header.tag,
+                vr: isCP246UN ? .SQ : header.vr,
+                valueLength: header.valueLength,
+                isExplicitVR: isCP246UN ? false : true,
+                byteOrder: isCP246UN ? .littleEndian : byteOrder
+            )
         }
         return parseLeafValue(header, byteOrder: byteOrder, isImplicitVR: false)
     }
@@ -1140,7 +1157,10 @@ struct DICOMParser: ~Copyable {
 
         if case .failure(let failure) = validateLength(valueLength) { return .failure(failure) }
         if valueLength == 0xFFFFFFFF && vr != .SQ && isStrict {
-            return .failure(DICOMParserFailure.malformed(offset: offset, reason: .undefinedNonSequence))
+            let isCP246UNSequence = (vr == .UN && nextTagIsSequenceItemOrDelimiter())
+            if !isCP246UNSequence {
+                return .failure(DICOMParserFailure.malformed(offset: offset, reason: .undefinedNonSequence))
+            }
         }
         return .success(ElementHeader(tag: tag, vr: vr, valueLength: valueLength))
     }
@@ -1239,7 +1259,10 @@ struct DICOMParser: ~Copyable {
         
         if case .failure(let failure) = validateLength(valueLength) { return .failure(failure) }
         if valueLength == 0xFFFFFFFF && vr != .SQ && isStrict {
-            return .failure(DICOMParserFailure.malformed(offset: offset, reason: .undefinedNonSequence))
+            let isCP246UNSequence = (vr == .UN && nextTagIsSequenceItemOrDelimiter())
+            if !isCP246UNSequence {
+                return .failure(DICOMParserFailure.malformed(offset: offset, reason: .undefinedNonSequence))
+            }
         }
         return .success(ElementHeader(tag: tag, vr: vr, valueLength: valueLength))
     }

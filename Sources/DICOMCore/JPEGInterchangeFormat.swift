@@ -143,15 +143,30 @@ public enum JPEGInterchangeFormat {
         var bytes = [UInt8](stream)
         guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return stream }
         var offset = 2
+        var entropy = false
         var idMap: (c0: UInt8, c1: UInt8, c2: UInt8)?
+        var patchedAnySOS = false
 
         while offset < bytes.count {
-            guard bytes[offset] == 0xFF else { return stream }
+            if entropy {
+                while offset < bytes.count {
+                    if bytes[offset] != 0xFF { offset += 1; continue }
+                    guard offset + 1 < bytes.count else { return stream }
+                    let next = bytes[offset + 1]
+                    if next == 0x00 || (0xD0...0xD7).contains(next) { offset += 2; continue }
+                    break
+                }
+                entropy = false
+            }
+            guard offset < bytes.count, bytes[offset] == 0xFF else { return stream }
             while offset < bytes.count, bytes[offset] == 0xFF { offset += 1 }
             guard offset < bytes.count else { return stream }
             let marker = bytes[offset]
             offset += 1
-            if marker == 0xD9 || marker == 0x00 || (0xD0...0xD8).contains(marker) {
+            if marker == 0xD9 {
+                return patchedAnySOS ? Data(bytes) : stream
+            }
+            if marker == 0x00 || (0xD0...0xD8).contains(marker) {
                 return stream
             }
             guard offset + 2 <= bytes.count else { return stream }
@@ -159,7 +174,7 @@ public enum JPEGInterchangeFormat {
             guard length >= 2, length <= bytes.count - offset else { return stream }
             let payload = offset + 2
 
-            if marker == 0xC0 || marker == 0xC1 || marker == 0xC3 {
+            if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3 {
                 guard idMap == nil, length == 17, bytes[payload + 5] == 3 else { return stream }
                 let c0 = bytes[payload + 6]
                 let c1 = bytes[payload + 9]
@@ -173,8 +188,10 @@ public enum JPEGInterchangeFormat {
                 bytes[payload + 9] = targetIDs.1
                 bytes[payload + 12] = targetIDs.2
             } else if marker == 0xDA {
-                guard let map = idMap, length == 12, bytes[payload] == 3 else { return stream }
-                for j in 0..<3 {
+                guard let map = idMap, length >= 8 else { return stream }
+                let ns = Int(bytes[payload])
+                guard (1...3).contains(ns), length == 6 + 2 * ns else { return stream }
+                for j in 0..<ns {
                     let csIndex = payload + 1 + 2 * j
                     switch bytes[csIndex] {
                     case map.c0: bytes[csIndex] = targetIDs.0
@@ -183,13 +200,120 @@ public enum JPEGInterchangeFormat {
                     default: return stream
                     }
                 }
-                return Data(bytes)
+                patchedAnySOS = true
+                entropy = true
             } else if (0xC0...0xCF).contains(marker), ![0xC4, 0xC8, 0xCC].contains(marker) {
                 return stream
             }
 
             offset += length
         }
+        return patchedAnySOS ? Data(bytes) : stream
+    }
+
+    /// Reconciles legacy hospital JPEG streams whose `SOS` component selectors are offset from
+    /// the `SOF` component identifiers (for example monochrome `SOF` ID `1` with `SOS` ID `0`,
+    /// or 3-component `SOF` IDs `[1, 2, 3]` with `SOS` selectors `[0, 1, 2]`).
+    ///
+    /// Returns `stream` unchanged without copying when all `SOS` selectors already match `SOF`
+    /// or when the mismatch cannot be mapped deterministically without ambiguity.
+    static func normalizingLegacySOFSOSComponentIDs(_ stream: Data) -> Data {
+        guard stream.count >= 16 else { return stream }
+        var bytes = [UInt8](stream)
+        guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return stream }
+
+        var offset = 2
+        var entropy = false
+        var sofIDs: [UInt8] = []
+        var sosSelectorOffsets: [[Int]] = []
+        var hasMismatch = false
+
+        while offset < bytes.count {
+            if entropy {
+                while offset < bytes.count {
+                    if bytes[offset] != 0xFF { offset += 1; continue }
+                    guard offset + 1 < bytes.count else { return stream }
+                    let next = bytes[offset + 1]
+                    if next == 0x00 || (0xD0...0xD7).contains(next) { offset += 2; continue }
+                    break
+                }
+                entropy = false
+            }
+            guard offset < bytes.count, bytes[offset] == 0xFF else { return stream }
+            while offset < bytes.count, bytes[offset] == 0xFF { offset += 1 }
+            guard offset < bytes.count else { return stream }
+            let marker = bytes[offset]
+            offset += 1
+            if marker == 0xD9 { break }
+            if marker == 0x00 || (0xD0...0xD8).contains(marker) { return stream }
+            guard offset + 2 <= bytes.count else { return stream }
+            let length = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+            guard length >= 2, length <= bytes.count - offset else { return stream }
+            let payload = offset + 2
+
+            if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3 {
+                guard sofIDs.isEmpty, length >= 8 else { return stream }
+                let nf = Int(bytes[payload + 5])
+                guard (nf == 1 || nf == 3), length == 8 + 3 * nf else { return stream }
+                for i in 0..<nf {
+                    sofIDs.append(bytes[payload + 6 + 3 * i])
+                }
+            } else if marker == 0xDA {
+                guard !sofIDs.isEmpty, length >= 8 else { return stream }
+                let ns = Int(bytes[payload])
+                guard ns > 0, ns <= sofIDs.count, length == 6 + 2 * ns else { return stream }
+                var positions: [Int] = []
+                positions.reserveCapacity(ns)
+                for j in 0..<ns {
+                    let pos = payload + 1 + 2 * j
+                    positions.append(pos)
+                    if !sofIDs.contains(bytes[pos]) {
+                        hasMismatch = true
+                    }
+                }
+                sosSelectorOffsets.append(positions)
+                entropy = true
+            }
+            offset += length
+        }
+
+        guard hasMismatch, !sofIDs.isEmpty, !sosSelectorOffsets.isEmpty else { return stream }
+
+        if sofIDs.count == 1 {
+            for positions in sosSelectorOffsets {
+                guard positions.count == 1 else { return stream }
+                bytes[positions[0]] = sofIDs[0]
+            }
+            return Data(bytes)
+        }
+
+        // 3-component SOF: check consistent 0-based vs 1-based selector shift (0,1,2 -> sofIDs[0,1,2])
+        // or single interleaved 3-component SOS with 3 distinct selectors.
+        if sofIDs.count == 3 {
+            let allZeroBased = sosSelectorOffsets.allSatisfy { positions in
+                let vals = positions.map { bytes[$0] }
+                return Set(vals).count == vals.count && vals.allSatisfy { $0 <= 2 }
+            }
+            if allZeroBased {
+                for positions in sosSelectorOffsets {
+                    for pos in positions {
+                        bytes[pos] = sofIDs[Int(bytes[pos])]
+                    }
+                }
+                return Data(bytes)
+            }
+            if sosSelectorOffsets.count == 1 && sosSelectorOffsets[0].count == 3 {
+                let positions = sosSelectorOffsets[0]
+                let vals = positions.map { bytes[$0] }
+                if Set(vals).count == 3 {
+                    bytes[positions[0]] = sofIDs[0]
+                    bytes[positions[1]] = sofIDs[1]
+                    bytes[positions[2]] = sofIDs[2]
+                    return Data(bytes)
+                }
+            }
+        }
+
         return stream
     }
 

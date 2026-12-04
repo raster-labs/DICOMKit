@@ -7,7 +7,7 @@ import DICOMDictionary
 ///
 /// Adapter errors for missing files, an empty operation list, or failed writes.
 /// Checked edits also throw `TagEditRefusal` for invalid selectors or values.
-public enum TagEditorError: Error, LocalizedError {
+public enum TagEditorError: Error, LocalizedError, Sendable {
     case fileNotFound(String)
     case noOperationsSpecified
     case writeError(String)
@@ -30,9 +30,123 @@ public enum TagEditorError: Error, LocalizedError {
 /// Tag names and VRs are resolved through `DataElementDictionary` (the full DICOM
 /// data dictionary). Checked edits refuse unresolved specifiers transactionally.
 /// Shared by the `dicom-tags` CLI and DICOMStudio so they cannot drift.
-public struct TagEditor {
+/// A parsed flat tag or 1-based nested sequence path (e.g. `0010,0010`,
+/// `(0008,1115)[1]/(0008,114A)[2]/(0008,1155)`, or `ReferencedSeriesSequence[1]/SeriesInstanceUID`).
+public struct TagPath: Sendable, Equatable, Hashable {
+    public struct Segment: Sendable, Equatable, Hashable {
+        public let tag: Tag
+        /// 1-based sequence item index for intermediate sequence segments; `nil` on the leaf tag.
+        public let itemIndexOneBased: Int?
+
+        public init(tag: Tag, itemIndexOneBased: Int? = nil) {
+            self.tag = tag
+            self.itemIndexOneBased = itemIndexOneBased
+        }
+
+        /// Zero-based sequence item index when `itemIndexOneBased` is present and `>= 1`.
+        public var itemIndexZeroBased: Int? {
+            guard let oneBased = itemIndexOneBased, oneBased >= 1 else { return nil }
+            return oneBased - 1
+        }
+    }
+
+    public let segments: [Segment]
+
+    public init?(segments: [Segment]) {
+        guard !segments.isEmpty else { return nil }
+        for idx in 0..<(segments.count - 1) {
+            guard let oneBased = segments[idx].itemIndexOneBased, oneBased >= 1 else { return nil }
+        }
+        guard segments.last?.itemIndexOneBased == nil else { return nil }
+        self.segments = segments
+    }
+
+    /// Non-nil when this path refers to a root-level tag with no enclosing sequence segments.
+    public var singleTag: Tag? {
+        segments.count == 1 ? segments[0].tag : nil
+    }
+
+    /// The leaf tag being modified or deleted.
+    public var leafTag: Tag {
+        segments[segments.count - 1].tag
+    }
+}
+
+public struct TagEditor: Sendable {
 
     public init() {}
+
+    /// Parse a flat tag specifier or 1-based nested sequence path such as
+    /// `(0008,1115)[1]/(0008,1150)` or `ReferencedSeriesSequence[1]/SeriesInstanceUID`.
+    public func parseTagPath(_ spec: String) -> TagPath? {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if !trimmed.contains("/") && !trimmed.contains("[") {
+            guard let tag = parseTagSpecifier(trimmed) else { return nil }
+            return TagPath(segments: [TagPath.Segment(tag: tag, itemIndexOneBased: nil)])
+        }
+        let rawParts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !rawParts.isEmpty else { return nil }
+        var segments: [TagPath.Segment] = []
+        segments.reserveCapacity(rawParts.count)
+        for part in rawParts {
+            let token = String(part).trimmingCharacters(in: .whitespaces)
+            guard !token.isEmpty else { return nil }
+            if let openBracket = token.firstIndex(of: "["), token.hasSuffix("]") {
+                let tagPart = String(token[..<openBracket])
+                let idxText = String(token[token.index(after: openBracket)..<token.index(before: token.endIndex)])
+                guard let tag = parseTagSpecifier(tagPart),
+                      let oneBased = Int(idxText), oneBased >= 1 else {
+                    return nil
+                }
+                segments.append(TagPath.Segment(tag: tag, itemIndexOneBased: oneBased))
+            } else {
+                guard let tag = parseTagSpecifier(token) else { return nil }
+                segments.append(TagPath.Segment(tag: tag, itemIndexOneBased: nil))
+            }
+        }
+        return TagPath(segments: segments)
+    }
+
+    /// Transactionally set a single tag or nested sequence path in `dataSet` using strict `TagEditRules`.
+    public func setValue(_ value: String, at path: TagPath, in dataSet: inout DataSet) throws {
+        let spec = "\(formatPath(path))=\(value)"
+        _ = try applyCheckedChanges(
+            to: &dataSet,
+            sets: [spec],
+            deletes: [],
+            deletePrivate: false,
+            sourceDataSet: nil,
+            copyTags: [],
+            verbose: false,
+            dryRun: false
+        )
+    }
+
+    /// Transactionally delete a single tag or nested sequence path in `dataSet` using strict `TagEditRules`.
+    public func delete(at path: TagPath, in dataSet: inout DataSet) throws {
+        let spec = formatPath(path)
+        _ = try applyCheckedChanges(
+            to: &dataSet,
+            sets: [],
+            deletes: [spec],
+            deletePrivate: false,
+            sourceDataSet: nil,
+            copyTags: [],
+            verbose: false,
+            dryRun: false
+        )
+    }
+
+    private func formatPath(_ path: TagPath) -> String {
+        path.segments.map { seg in
+            let hex = String(format: "(%04X,%04X)", seg.tag.group, seg.tag.element)
+            if let idx = seg.itemIndexOneBased {
+                return "\(hex)[\(idx)]"
+            }
+            return hex
+        }.joined(separator: "/")
+    }
 
     /// Parse a tag specifier: `PatientName`, `0010,0010`, `(0010,0010)`, or `00100010`.
     /// Returns `nil` for an unresolved name or malformed hex.
@@ -174,10 +288,10 @@ public struct TagEditor {
     }
 
     private func changesCharacterSet(sets: [String], deletes: [String], source: DataSet?, copyTags: [String]) -> Bool {
-        if deletes.contains(where: { parseTagSpecifier($0) == .specificCharacterSet }) { return true }
+        if deletes.contains(where: { parseTagPath($0)?.singleTag == .specificCharacterSet }) { return true }
         if sets.contains(where: { spec in
             guard let equals = spec.firstIndex(of: "=") else { return false }
-            return parseTagSpecifier(String(spec[..<equals])) == .specificCharacterSet
+            return parseTagPath(String(spec[..<equals]))?.singleTag == .specificCharacterSet
         }) { return true }
         guard let source else { return false }
         return copyTags.isEmpty ? source[.specificCharacterSet] != nil
@@ -210,28 +324,56 @@ public struct TagEditor {
     ) throws -> [String] {
         var descriptions: [String] = []
         if strict {
-            for spec in deletes + copyTags {
+            for spec in deletes {
+                guard let path = parseTagPath(spec) else { throw TagEditRefusal("Unknown or malformed tag path: \(specifierDescription(spec))") }
+                for seg in path.segments {
+                    if let reason = TagEditRules.dataSetRefusal(for: seg.tag) { throw TagEditRefusal(reason) }
+                }
+            }
+            for spec in copyTags {
                 guard let tag = parseTagSpecifier(spec) else { throw TagEditRefusal("Unknown or malformed tag: \(specifierDescription(spec))") }
                 if let reason = TagEditRules.dataSetRefusal(for: tag) { throw TagEditRefusal(reason) }
             }
             for spec in sets {
-                guard let equals = spec.firstIndex(of: "="), let tag = parseTagSpecifier(String(spec[..<equals])) else {
-                    throw TagEditRefusal("Invalid --set \(specifierDescription(spec)); expected a known TagName=Value or numeric tag")
+                guard let equals = spec.firstIndex(of: "="), let path = parseTagPath(String(spec[..<equals])) else {
+                    throw TagEditRefusal("Invalid --set \(specifierDescription(spec)); expected a known TagName=Value, numeric tag, or sequence path")
                 }
-                if let reason = TagEditRules.dataSetRefusal(for: tag) { throw TagEditRefusal(reason) }
+                for seg in path.segments {
+                    if let reason = TagEditRules.dataSetRefusal(for: seg.tag) { throw TagEditRefusal(reason) }
+                }
             }
             if !copyTags.isEmpty, sourceDataSet == nil { throw TagEditRefusal("Copy selectors require a source dataset") }
         }
         for spec in deletes {
-            guard let tag = parseTagSpecifier(spec) else { descriptions.append("DELETE \(spec) (unknown tag, skipped)"); continue }
-            let label = label(for: tag)
-            if tag == .sopClassUID || tag == .sopInstanceUID {
-                let refusal = TagEditRefusal("DELETE \(label): a SOP identity cannot be removed by a tag edit")
-                if strict { throw refusal }
-                descriptions.append("DELETE \(label) (refused: \(refusal.message))")
-            } else if let reason = TagEditRules.dataSetRefusal(for: tag) { descriptions.append("DELETE \(label) (refused: \(reason))") }
-            else if dataSet[tag] != nil { dataSet.remove(tag: tag); descriptions.append("DELETE \(label)") }
-            else { descriptions.append("DELETE \(label) (not present, skipped)") }
+            guard let path = parseTagPath(spec) else { descriptions.append("DELETE \(spec) (unknown tag, skipped)"); continue }
+            if let tag = path.singleTag {
+                let label = label(for: tag)
+                if tag == .sopClassUID || tag == .sopInstanceUID {
+                    let refusal = TagEditRefusal("DELETE \(label): a SOP identity cannot be removed by a tag edit")
+                    if strict { throw refusal }
+                    descriptions.append("DELETE \(label) (refused: \(refusal.message))")
+                } else if let reason = TagEditRules.dataSetRefusal(for: tag) {
+                    descriptions.append("DELETE \(label) (refused: \(reason))")
+                } else if dataSet[tag] != nil {
+                    dataSet.remove(tag: tag); descriptions.append("DELETE \(label)")
+                } else {
+                    descriptions.append("DELETE \(label) (not present, skipped)")
+                }
+            } else {
+                do {
+                    for seg in path.segments {
+                        if let reason = TagEditRules.dataSetRefusal(for: seg.tag) {
+                            throw TagEditRefusal(reason)
+                        }
+                    }
+                    let removed = try deleteNestedPath(path.segments[...], in: &dataSet)
+                    let desc = formatPath(path)
+                    descriptions.append(removed ? "DELETE \(desc)" : "DELETE \(desc) (not present, skipped)")
+                } catch {
+                    if strict { throw error }
+                    descriptions.append("DELETE \(formatPath(path)) (refused: \(error.localizedDescription))")
+                }
+            }
         }
         if deletePrivate {
             let tags = dataSet.tags.filter(\.isOddGroup)
@@ -282,20 +424,88 @@ public struct TagEditor {
                 descriptions.append("SET \(spec) (invalid format, expected TagName=Value)"); continue
             }
             let tagText = String(spec[..<equals]), value = String(spec[spec.index(after: equals)...])
-            guard let tag = parseTagSpecifier(tagText) else { descriptions.append("SET \(tagText) (unknown tag, skipped)"); continue }
-            let label = label(for: tag)
-            do {
-                if let reason = TagEditRules.dataSetRefusal(for: tag) { throw TagEditRefusal(reason) }
-                let vr = try TagEditRules.resolvedWriteVR(for: tag, existing: dataSet[tag]?.vr, in: context)
-                let element = try TagEditRules.element(tag: tag, vr: vr, text: value).get()
-                dataSet[tag] = element
-                descriptions.append("SET \(label) = \(value)")
-            } catch {
-                if strict { throw error }
-                descriptions.append("SET \(label) (refused: \(error.localizedDescription))")
+            guard let path = parseTagPath(tagText) else { descriptions.append("SET \(tagText) (unknown tag, skipped)"); continue }
+            if let tag = path.singleTag {
+                let label = label(for: tag)
+                do {
+                    if let reason = TagEditRules.dataSetRefusal(for: tag) { throw TagEditRefusal(reason) }
+                    let vr = try TagEditRules.resolvedWriteVR(for: tag, existing: dataSet[tag]?.vr, in: context)
+                    let element = try TagEditRules.element(tag: tag, vr: vr, text: value).get()
+                    dataSet[tag] = element
+                    descriptions.append("SET \(label) = \(value)")
+                } catch {
+                    if strict { throw error }
+                    descriptions.append("SET \(label) (refused: \(error.localizedDescription))")
+                }
+            } else {
+                do {
+                    for seg in path.segments {
+                        if let reason = TagEditRules.dataSetRefusal(for: seg.tag) { throw TagEditRefusal(reason) }
+                    }
+                    try setNestedPath(path.segments[...], value: value, context: context, in: &dataSet)
+                    descriptions.append("SET \(formatPath(path)) = \(value)")
+                } catch {
+                    if strict { throw error }
+                    descriptions.append("SET \(formatPath(path)) (refused: \(error.localizedDescription))")
+                }
             }
         }
         return descriptions
+    }
+
+    private func deleteNestedPath(_ segments: ArraySlice<TagPath.Segment>, in dataSet: inout DataSet) throws -> Bool {
+        guard let first = segments.first else { return false }
+        if segments.count == 1 {
+            guard dataSet[first.tag] != nil else { return false }
+            dataSet.remove(tag: first.tag)
+            return true
+        }
+        guard let zeroBased = first.itemIndexZeroBased else {
+            throw TagEditRefusal("Sequence segment \(label(for: first.tag)) requires a 1-based item index")
+        }
+        guard var items = dataSet[first.tag]?.sequenceItems else {
+            throw TagEditRefusal("Tag \(label(for: first.tag)) is not a sequence or is absent")
+        }
+        guard items.indices.contains(zeroBased) else {
+            throw TagEditRefusal("Sequence \(label(for: first.tag)) has \(items.count) item(s); index [\(zeroBased + 1)] is out of bounds")
+        }
+        var childDataSet = DataSet(elements: Array(items[zeroBased].elements.values))
+        let removed = try deleteNestedPath(segments.dropFirst(), in: &childDataSet)
+        if removed {
+            let sortedElements = childDataSet.tags.sorted().compactMap { childDataSet[$0] }
+            items[zeroBased] = SequenceItem(elements: sortedElements)
+            dataSet.setSequence(items, for: first.tag)
+        }
+        return removed
+    }
+
+    private func setNestedPath(
+        _ segments: ArraySlice<TagPath.Segment>,
+        value: String,
+        context: DataSet,
+        in dataSet: inout DataSet
+    ) throws {
+        guard let first = segments.first else { return }
+        if segments.count == 1 {
+            let vr = try TagEditRules.resolvedWriteVR(for: first.tag, existing: dataSet[first.tag]?.vr, in: context)
+            let element = try TagEditRules.element(tag: first.tag, vr: vr, text: value).get()
+            dataSet[first.tag] = element
+            return
+        }
+        guard let zeroBased = first.itemIndexZeroBased else {
+            throw TagEditRefusal("Sequence segment \(label(for: first.tag)) requires a 1-based item index")
+        }
+        guard var items = dataSet[first.tag]?.sequenceItems else {
+            throw TagEditRefusal("Tag \(label(for: first.tag)) is not a sequence or is absent")
+        }
+        guard items.indices.contains(zeroBased) else {
+            throw TagEditRefusal("Sequence \(label(for: first.tag)) has \(items.count) item(s); index [\(zeroBased + 1)] is out of bounds")
+        }
+        var childDataSet = DataSet(elements: Array(items[zeroBased].elements.values))
+        try setNestedPath(segments.dropFirst(), value: value, context: context, in: &childDataSet)
+        let sortedElements = childDataSet.tags.sorted().compactMap { childDataSet[$0] }
+        items[zeroBased] = SequenceItem(elements: sortedElements)
+        dataSet.setSequence(items, for: first.tag)
     }
 
     private func specifierDescription(_ text: String) -> String { String(reflecting: text) }

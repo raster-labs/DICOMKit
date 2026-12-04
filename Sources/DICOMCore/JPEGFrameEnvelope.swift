@@ -11,6 +11,8 @@ struct JPEGFrameEnvelope {
     let precision: Int
     let components: Components
     let scanParameters: Scans
+    let scanCount: Int
+    let hasValidProgressiveScans: Bool
     let jfif: Bool
     let adobeTransform: UInt8?
 
@@ -146,7 +148,10 @@ struct JPEGFrameEnvelope {
         var width = 0, height = 0, precision = 0
         var components = Components()
         var scans = Scans()
+        var scanCount = 0
         var scanned: UInt8 = 0
+        var dcScanned: UInt8 = 0
+        var validProgressive = true
         var jfif = false
         var adobe: UInt8?
         var markers = 0
@@ -184,7 +189,9 @@ struct JPEGFrameEnvelope {
             markers += 1
             guard markers <= 4096 else { return .failure(DICOMManagedFailure(.limitExceeded, offset: p, markers)) }
             if marker == 0xd9 {
-                guard let process, scans.count > 0, scanned == (1 << components.count) - 1 else {
+                let requiredCoverage: UInt8 = (1 << components.count) - 1
+                let coverage = (process == 0xc2) ? dcScanned : scanned
+                guard let process, scanCount > 0, coverage == requiredCoverage else {
                     return .failure(DICOMManagedFailure(.malformed, offset: p, 4))
                 }
                 guard p == data.count || (p % 2 == 1 && p + 1 == data.count && data[p] == 0) else {
@@ -192,9 +199,10 @@ struct JPEGFrameEnvelope {
                 }
                 return .success(Self(process: process, width: width, height: height, precision: precision,
                             components: components, scanParameters: scans,
+                            scanCount: scanCount, hasValidProgressiveScans: validProgressive,
                             jfif: jfif, adobeTransform: adobe))
             }
-            if jpegLS && marker == 0xd8 && process == nil && scans.count == 0 {
+            if jpegLS && marker == 0xd8 && process == nil && scanCount == 0 {
                 continue
             }
             guard marker != 0xd8, marker != 0, !(0xd0...0xd7).contains(marker), marker != 1,
@@ -205,8 +213,8 @@ struct JPEGFrameEnvelope {
             }
             let begin = p + 2, end = p + length
             if (0xc0...0xcf).contains(marker) && marker != 0xc4 && marker != 0xc8 && marker != 0xcc || marker == 0xf7 {
-                guard process == nil, scans.count == 0,
-                      jpegLS ? marker == 0xf7 : (marker == 0xc0 || marker == 0xc1 || marker == 0xc3),
+                guard process == nil, scanCount == 0,
+                      jpegLS ? marker == 0xf7 : (marker == 0xc0 || marker == 0xc1 || marker == 0xc2 || marker == 0xc3),
                       length >= 8 else { return .failure(DICOMManagedFailure(.malformed, offset: p, 8)) }
                 precision = Int(data[begin]); height = word(begin + 1); width = word(begin + 3)
                 let count = Int(data[begin + 5])
@@ -228,24 +236,49 @@ struct JPEGFrameEnvelope {
                 guard count > 0, count <= components.count, length == 6 + 2 * count else {
                     return .failure(DICOMManagedFailure(.malformed, offset: p, 12))
                 }
+                let ss = Int(data[end - 3])
+                let se = Int(data[end - 2])
+                let approx = Int(data[end - 1])
                 // Masks use SOF positions, so arbitrary UInt8 identifiers remain valid.
                 var scanMask: UInt8 = 0
                 for selector in 0..<count {
-                    guard let index = components.index(of: data[begin + 1 + 2 * selector]),
-                          (scanned | scanMask) & (1 << index) == 0 else {
+                    guard let index = components.index(of: data[begin + 1 + 2 * selector]) else {
                         return .failure(DICOMManagedFailure(.malformed, offset: p, 13))
+                    }
+                    if process == 0xc2 {
+                        guard (scanMask & (1 << index)) == 0 else {
+                            return .failure(DICOMManagedFailure(.malformed, offset: p, 13))
+                        }
+                    } else {
+                        guard ((scanned | scanMask) & (1 << index)) == 0 else {
+                            return .failure(DICOMManagedFailure(.malformed, offset: p, 13))
+                        }
                     }
                     scanMask |= 1 << index
                 }
                 // SwiftJLI's lossless implementation decodes one interleaved scan only.
-                guard process != 0xc3 || (scans.count == 0 && count == components.count) else {
+                guard process != 0xc3 || (scanCount == 0 && count == components.count) else {
                     return .failure(DICOMManagedFailure(.malformed, offset: p, 14))
                 }
-                // Each successful SOS consumes at least one previously uncovered component;
-                // the three-component SOF limit therefore also bounds successful scans to three.
+                if process == 0xc2 {
+                    guard scanCount < 128 else {
+                        return .failure(DICOMManagedFailure(.limitExceeded, offset: p, scanCount + 1))
+                    }
+                    let ah = approx >> 4
+                    let al = approx & 0x0f
+                    if !(0 <= ss && ss <= se && se <= 63 && ah <= 13 && al <= 13)
+                        || (ss == 0 ? se != 0 : count != 1) {
+                        validProgressive = false
+                    }
+                    if ss == 0 {
+                        dcScanned |= scanMask
+                    }
+                }
                 scanned |= scanMask
-                scans.append(Scan(first: Int(data[end - 3]), last: Int(data[end - 2]),
-                                  approximation: Int(data[end - 1])))
+                if scans.count < 4 {
+                    scans.append(Scan(first: ss, last: se, approximation: approx))
+                }
+                scanCount += 1
                 entropy = true
             } else if marker == 0xe0, end - begin >= 5 {
                 jfif = jfif || (data[begin] == 0x4a && data[begin + 1] == 0x46 && data[begin + 2] == 0x49

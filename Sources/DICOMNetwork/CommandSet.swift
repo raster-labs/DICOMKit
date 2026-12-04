@@ -399,7 +399,8 @@ public struct CommandSet: Sendable, Hashable {
     /// - Parameter data: The binary data (Implicit VR Little Endian)
     /// - Returns: The decoded command set
     /// - Throws: `DICOMNetworkError.decodingFailed` if decoding fails
-    public static func decode(from data: Data) throws -> CommandSet {
+    public static func decode(from rawData: Data) throws -> CommandSet {
+        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
         var elements: [Tag: Data] = [:]
         var offset = 0
         
@@ -418,13 +419,21 @@ public struct CommandSet: Sendable, Hashable {
             offset += 4
             
             // Read value
-            guard offset + Int(valueLength) <= data.count else {
+            guard let lengthInt = Int(exactly: valueLength),
+                  lengthInt >= 0,
+                  lengthInt <= data.count - offset else {
                 throw DICOMNetworkError.decodingFailed("Command set value exceeds data bounds")
             }
-            let value = data.subdata(in: offset..<(offset + Int(valueLength)))
-            offset += Int(valueLength)
+            guard elements[tag] == nil else {
+                throw DICOMNetworkError.decodingFailed("Duplicate command element \(tag) in DIMSE command set")
+            }
+            let value = data.subdata(in: offset..<(offset + lengthInt))
+            offset += lengthInt
             
             elements[tag] = value
+        }
+        guard elements.isEmpty || offset == data.count else {
+            throw DICOMNetworkError.decodingFailed("Trailing \(data.count - offset) truncated byte(s) in DIMSE command set")
         }
         
         return CommandSet(elements: elements)

@@ -41,6 +41,50 @@ public struct DICOMwebConfiguration: Sendable {
     /// The PS3.15 Annex B Secure Transport Connection Profile for `https` connections; nil
     /// leaves URLSession's defaults (see ``TLSProfile`` for what is and is not enforced).
     public let tlsProfile: TLSProfile?
+
+    /// Certificate validation policy for HTTPS connections (supports isolated DER trust anchors and pinning).
+    public enum TLSTrustPolicy: Sendable, Equatable, Hashable {
+        /// Standard operating-system trust store evaluation.
+        case system
+        /// Accept all server certificates (development / loopback tests only).
+        case disabled
+        /// Evaluate solely against the provided DER-encoded anchor certificates.
+        case customAnchors([Data], allowNetworkFetch: Bool = false)
+        /// Pin against exact DER-encoded leaf server certificates.
+        case pinnedCertificates([Data])
+    }
+
+    /// Minimum TLS protocol version policy for HTTPS connections.
+    public enum TLSVersion: String, Sendable, Equatable, Hashable, Codable {
+        case tls12 = "1.2"
+        case tls13 = "1.3"
+    }
+
+    /// Optional explicit minimum TLS version override (`nil` defers to `tlsProfile` or system default).
+    public let minimumTLSVersion: TLSVersion?
+
+    /// Server certificate trust policy for HTTPS connections (default: `.system`).
+    public let tlsTrustPolicy: TLSTrustPolicy
+
+    /// When `followRedirects == false`, allows up to this many benign same-origin GET/HEAD redirects
+    /// (default: `0`, i.e. strictly fail-closed on all 3xx). Mutating methods (POST/PUT/PATCH/DELETE)
+    /// are never redirected when `followRedirects == false`.
+    public let maxSameOriginGETRedirects: Int
+
+    /// Optional policy validator invoked before following any same-origin GET/HEAD redirect hop.
+    /// Throwing from this closure cancels the redirect and surfaces the thrown error.
+    public let redirectValidator: (@Sendable (URL, String) throws -> Void)?
+
+    /// Whether `HTTPClient` retries transient connection errors with exponential backoff (default: `true`).
+    public let retryOnTransientFailure: Bool
+
+    /// Optional hard cap in bytes on any single HTTP response body (`nil` = unbounded).
+    /// When exceeded, the transfer is cancelled incrementally and throws `DICOMwebError.payloadTooLarge`.
+    public let maxResponseBytes: Int?
+
+    /// When `true`, uses `URLSessionConfiguration.ephemeral` with cookies disabled (suitable for
+    /// strict privacy / loopback daemon transports).
+    public let ephemeralSession: Bool
     
     /// Creates a DICOMweb configuration
     /// - Parameters:
@@ -51,10 +95,13 @@ public struct DICOMwebConfiguration: Sendable {
     ///   - preferredTransferSyntaxes: Preferred transfer syntaxes
     ///   - includeMetadata: Whether to include metadata
     ///   - maxConcurrentRequests: Maximum concurrent requests
-    ///   - followRedirects: Whether to follow redirects
+    ///   - followRedirects: Whether to follow redirects (when `false`, HTTP 3xx is refused fail-closed)
     ///   - customHeaders: Custom HTTP headers
     ///   - userAgent: User agent string
     ///   - tlsProfile: PS3.15 Annex B TLS profile for `https` (default: nil, URLSession's defaults)
+    ///   - tlsTrustPolicy: Certificate trust validation policy (default: `.system`)
+    ///   - maxResponseBytes: Optional maximum response body cap in bytes (default: `nil`)
+    ///   - ephemeralSession: Use ephemeral cookie-free URLSession (default: `false`)
     public init(
         baseURL: URL,
         authentication: Authentication? = nil,
@@ -69,7 +116,14 @@ public struct DICOMwebConfiguration: Sendable {
         followRedirects: Bool = true,
         customHeaders: [String: String] = [:],
         userAgent: String = "DICOMKit/1.0",
-        tlsProfile: TLSProfile? = nil
+        tlsProfile: TLSProfile? = nil,
+        minimumTLSVersion: TLSVersion? = nil,
+        tlsTrustPolicy: TLSTrustPolicy = .system,
+        maxResponseBytes: Int? = nil,
+        ephemeralSession: Bool = false,
+        maxSameOriginGETRedirects: Int = 0,
+        redirectValidator: (@Sendable (URL, String) throws -> Void)? = nil,
+        retryOnTransientFailure: Bool = true
     ) {
         self.baseURL = baseURL
         self.authentication = authentication
@@ -82,6 +136,13 @@ public struct DICOMwebConfiguration: Sendable {
         self.customHeaders = customHeaders
         self.userAgent = userAgent
         self.tlsProfile = tlsProfile
+        self.minimumTLSVersion = minimumTLSVersion
+        self.tlsTrustPolicy = tlsTrustPolicy
+        self.maxResponseBytes = maxResponseBytes
+        self.ephemeralSession = ephemeralSession
+        self.maxSameOriginGETRedirects = max(0, maxSameOriginGETRedirects)
+        self.redirectValidator = redirectValidator
+        self.retryOnTransientFailure = retryOnTransientFailure
     }
     
     /// Creates a DICOMweb configuration from a URL string

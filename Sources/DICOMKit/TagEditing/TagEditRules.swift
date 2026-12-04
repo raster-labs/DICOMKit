@@ -6,7 +6,7 @@ import DICOMDictionary
 /// A tag edit the standard does not allow. ``TagEditor/applyCheckedChanges(to:sets:deletes:deletePrivate:sourceDataSet:copyTags:verbose:dryRun:)``
 /// throws it before anything is changed, so a Data Set is never left half-edited
 /// (`dicom-tags` exits 1).
-public struct TagEditRefusal: Error, LocalizedError, Equatable {
+public struct TagEditRefusal: Error, LocalizedError, Equatable, Sendable {
     public let message: String
     public init(_ message: String) { self.message = message }
     public var errorDescription: String? { message }

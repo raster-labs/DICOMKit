@@ -467,8 +467,10 @@ public struct GrayscalePresentationStateParser: Sendable {
             let bottomRight = (column: bottomRightValues[0], row: bottomRightValues[1])
 
             let sizeModeString = item.string(for: .presentationSizeMode)?
-                .trimmingCharacters(in: .whitespaces) ?? "SCALE TO FIT"
-            let sizeMode = PresentationSizeMode(rawValue: sizeModeString) ?? .scaleToFit
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "SCALE TO FIT"
+            guard let sizeMode = PresentationSizeMode(rawValue: sizeModeString) else {
+                return nil
+            }
 
             var pixelSpacing: (row: Double, column: Double)? = nil
             if let spacing = item[.presentationPixelSpacing]?.realValuesTolerant,
@@ -492,6 +494,10 @@ public struct GrayscalePresentationStateParser: Sendable {
                 magnificationRatio: magnificationRatio)
 
             let referencedImages = parseAnnotationReferencedImages(from: item)
+            if let rawRefSeq = item[.referencedImageSequence],
+               (rawRefSeq.sequenceItems?.isEmpty == false) && referencedImages.isEmpty {
+                return nil
+            }
             return ScopedDisplayedArea(displayedArea: area, referencedImages: referencedImages)
         }
     }
@@ -501,10 +507,11 @@ public struct GrayscalePresentationStateParser: Sendable {
             return []
         }
         return imageSeq.compactMap { imgItem -> ReferencedImage? in
-            guard let sopClassUID = imgItem.string(for: .referencedSOPClassUID),
-                  let sopInstanceUID = imgItem.string(for: .referencedSOPInstanceUID) else {
+            guard let sopInstanceUID = imgItem.string(for: .referencedSOPInstanceUID),
+                  !sopInstanceUID.isEmpty else {
                 return nil
             }
+            let sopClassUID = imgItem.string(for: .referencedSOPClassUID) ?? ""
             let frames = imgItem[.referencedFrameNumber]?.integerStringValues?.map { $0.value }
             return ReferencedImage(
                 sopClassUID: sopClassUID,

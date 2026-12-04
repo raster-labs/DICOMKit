@@ -22,7 +22,7 @@ import DICOMCore
 /// dcm4che has the option commented out, fo-dicom omits the sequence entirely.
 /// Stamping it on a pass-through file would be the same false-confidence bug the
 /// (0012,0062) guard exists to prevent.
-public struct PixelRedactor {
+public struct PixelRedactor: Sendable {
 
     /// What a cleaned region shows afterwards. Every style shares one safety-critical
     /// mechanic — **blank-then-draw**: the whole region is filled first (that is what
@@ -413,7 +413,7 @@ public struct PixelRedactor {
 }
 
 /// Errors from the pixel-redaction path.
-public enum PixelRedactionError: Error, LocalizedError, Equatable {
+public enum PixelRedactionError: Error, LocalizedError, Equatable, Sendable {
     /// The image declares burned-in identifiers but no strategy located them.
     case unresolvedRegion(String)
     /// The Clean Recognizable Visual Features Option was asked for without a region to blank.

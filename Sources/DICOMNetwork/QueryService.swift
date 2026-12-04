@@ -458,6 +458,204 @@ public enum DICOMQueryService {
         )
     }
 
+    /// Executes a bounded raw-identifier C-FIND exchange with streaming match decoding,
+    /// optional cumulative byte limit, and automatic `C-CANCEL-RQ` emission upon hitting `maxResults`
+    /// or `maxTotalBytes`.
+    ///
+    /// Suitable for callers that build custom C-FIND identifiers (e.g. Patient/Study/Series queries
+    /// with arbitrary return keys) while still relying on `DICOMQueryService` for association,
+    /// command/PDV framing, C-CANCEL draining, and timeout management.
+    public static func findRaw<Value: Sendable>(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: QueryConfiguration,
+        sopClassUID: String? = nil,
+        maxResults: Int = Int.max,
+        maxTotalBytes: Int = 8 * 1024 * 1024,
+        maxSingleDataSetBytes: Int = 1024 * 1024,
+        cancelAtLimit: Bool = false,
+        encodeIdentifier: @Sendable (_ transferSyntaxUID: String) throws -> Data,
+        onMatch: @escaping @Sendable (_ data: Data, _ transferSyntaxUID: String, _ unsupportedOptionalKeys: Bool) async throws -> Value
+    ) async throws -> [Value] {
+        let effectiveSOPClass = sopClassUID ?? configuration.informationModel.findSOPClassUID
+        let associationConfig = AssociationConfiguration(
+            callingAETitle: configuration.callingAETitle,
+            calledAETitle: configuration.calledAETitle,
+            host: host,
+            port: port,
+            maxPDUSize: configuration.maxPDUSize,
+            implementationClassUID: configuration.implementationClassUID,
+            implementationVersionName: configuration.implementationVersionName,
+            timeout: configuration.timeout,
+            artimTimeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
+            userIdentity: configuration.userIdentity,
+            maxCommandBytes: 64 * 1024,
+            maxDataSetBytes: maxSingleDataSetBytes
+        )
+        let association = Association(configuration: associationConfig)
+        let presentationContext = try PresentationContext(
+            id: 1,
+            abstractSyntax: effectiveSOPClass,
+            transferSyntaxes: [
+                explicitVRLittleEndianTransferSyntaxUID,
+                implicitVRLittleEndianTransferSyntaxUID
+            ]
+        )
+
+        do {
+            let negotiated = try await association.request(presentationContexts: [presentationContext])
+            guard negotiated.isContextAccepted(1),
+                  let syntax = negotiated.acceptedTransferSyntax(forContextID: 1) else {
+                try await association.abort()
+                throw DICOMNetworkError.sopClassNotSupported(effectiveSOPClass)
+            }
+            let maxPDU = negotiated.maxPDUSize == 0 ? configuration.maxPDUSize : min(configuration.maxPDUSize, negotiated.maxPDUSize)
+            let identifierData = try encodeIdentifier(syntax)
+
+            let request = CFindRequest(
+                messageID: 1,
+                affectedSOPClassUID: effectiveSOPClass,
+                priority: .medium,
+                presentationContextID: 1
+            )
+            let fragmenter = MessageFragmenter(maxPDUSize: maxPDU)
+            let requestPDUs = fragmenter.fragmentMessage(
+                commandSet: request.commandSet,
+                dataSet: identifierData,
+                presentationContextID: 1
+            )
+            for pdu in requestPDUs {
+                for pdv in pdu.presentationDataValues {
+                    try Task.checkCancellation()
+                    try await association.send(pdv: pdv)
+                }
+            }
+
+            let assembler = MessageAssembler(
+                maxCommandBytes: 64 * 1024,
+                maxDataSetBytes: maxSingleDataSetBytes
+            )
+            var matches: [Value] = []
+            var totalBytes = 0
+            var cancelledForLimit = false
+            var postCancelDrainCount = 0
+            let maxPostCancelDrain = 256
+
+            func sendCancel() async throws -> Bool {
+                let cancel = CCancelRequest(messageIDBeingCancelled: 1, presentationContextID: 1)
+                let cancelPDUs = fragmenter.fragmentMessage(
+                    commandSet: cancel.commandSet,
+                    dataSet: nil,
+                    presentationContextID: 1
+                )
+                do {
+                    for pdu in cancelPDUs {
+                        for pdv in pdu.presentationDataValues {
+                            try Task.checkCancellation()
+                            try await association.send(pdv: pdv)
+                        }
+                    }
+                    return true
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    return false
+                }
+            }
+
+            var completedLoop = false
+            do {
+                while !completedLoop {
+                    try Task.checkCancellation()
+                    let responsePDU = try await association.receive(timeout: configuration.timeout)
+                    let messages = try assembler.addAllPDVs(from: responsePDU)
+                    for (index, message) in messages.enumerated() {
+                        guard let findResponse = message.asCFindResponse() else {
+                            throw DICOMNetworkError.decodingFailed(
+                                "Expected C-FIND-RSP, got \(message.command?.description ?? "unknown")"
+                            )
+                        }
+                        let status = findResponse.status
+                        if status.isPending {
+                            guard let data = message.dataSet else {
+                                throw DICOMNetworkError.decodingFailed("Pending C-FIND-RSP missing identifier data set")
+                            }
+                            if cancelledForLimit {
+                                postCancelDrainCount += 1
+                                if postCancelDrainCount >= maxPostCancelDrain {
+                                    completedLoop = true
+                                    break
+                                }
+                                continue
+                            }
+                            if data.count > maxTotalBytes - totalBytes {
+                                if cancelAtLimit && !matches.isEmpty {
+                                    if try await sendCancel() {
+                                        cancelledForLimit = true
+                                        continue
+                                    } else {
+                                        completedLoop = true
+                                        break
+                                    }
+                                }
+                                throw DICOMNetworkError.limitExceeded("The query exceeded its result limit.")
+                            }
+                            if matches.count >= maxResults {
+                                if cancelAtLimit {
+                                    if try await sendCancel() {
+                                        cancelledForLimit = true
+                                        continue
+                                    } else {
+                                        completedLoop = true
+                                        break
+                                    }
+                                }
+                                throw DICOMNetworkError.limitExceeded("The query exceeded its result limit.")
+                            }
+                            totalBytes += data.count
+                            let unsupportedOptionalKeys = (status.rawValue == 0xFF01)
+                            matches.append(try await onMatch(data, syntax, unsupportedOptionalKeys))
+                            if cancelAtLimit && matches.count == maxResults {
+                                if try await sendCancel() {
+                                    cancelledForLimit = true
+                                } else {
+                                    completedLoop = true
+                                    break
+                                }
+                            }
+                        } else {
+                            guard index == messages.count - 1, !assembler.isProcessing else {
+                                throw DICOMNetworkError.decodingFailed("Unexpected trailing PDV after terminal C-FIND-RSP")
+                            }
+                            if status.isSuccess || (cancelledForLimit && status.isCancel) {
+                                if let trailing = message.dataSet, !trailing.isEmpty {
+                                    throw DICOMNetworkError.decodingFailed("Terminal C-FIND-RSP carried unexpected dataset")
+                                }
+                                completedLoop = true
+                                break
+                            }
+                            throw DICOMNetworkError.queryFailed(status)
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                await association.sendCancelBestEffort(
+                    messageIDBeingCancelled: 1,
+                    presentationContextID: 1,
+                    maxPDUSize: maxPDU
+                )
+                throw CancellationError()
+            }
+
+            try? await association.release()
+            return matches
+        } catch {
+            try? await association.abort()
+            throw error
+        }
+    }
+
     // MARK: - Shared query-key builder
 
     /// Builds the C-FIND `QueryKeys` for a direct query at `level` from user-supplied
@@ -707,7 +905,8 @@ public enum DICOMQueryService {
                 queryKeys: queryKeys,
                 transferSyntax: acceptedTransferSyntax,
                 sopClassUID: configuration.informationModel.findSOPClassUID,
-                specificCharacterSet: configuration.specificCharacterSet
+                specificCharacterSet: configuration.specificCharacterSet,
+                timeout: configuration.timeout
             )
             
             // Release association gracefully
@@ -736,7 +935,8 @@ public enum DICOMQueryService {
         queryKeys: QueryKeys,
         transferSyntax: String,
         sopClassUID: String,
-        specificCharacterSet: String? = nil
+        specificCharacterSet: String? = nil,
+        timeout: TimeInterval = 60
     ) async throws -> [GenericQueryResult] {
         // Build the query identifier data set
         let identifierData = buildQueryIdentifier(
@@ -771,44 +971,56 @@ public enum DICOMQueryService {
         
         // Receive responses
         var results: [GenericQueryResult] = []
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
-        while true {
-            let responsePDU = try await association.receive()
-            
-            if let message = try assembler.addPDVs(from: responsePDU) {
-                guard let findResponse = message.asCFindResponse() else {
-                    throw DICOMNetworkError.decodingFailed(
-                        "Expected C-FIND-RSP, got \(message.command?.description ?? "unknown")"
-                    )
-                }
+        do {
+            while true {
+                try Task.checkCancellation()
+                let responsePDU = try await association.receive(timeout: timeout)
                 
-                // Check the status
-                let status = findResponse.status
-                
-                if status.isPending {
-                    // Pending - parse the data set and add to results
-                    if let dataSetData = message.dataSet {
-                        let parsed = parseQueryResponseElements(data: dataSetData, transferSyntax: transferSyntax)
-                        results.append(GenericQueryResult(attributes: parsed.attributes, level: level,
-                                                          vrs: parsed.vrs, transferSyntaxUID: transferSyntax))
+                for message in try assembler.addAllPDVs(from: responsePDU) {
+                    guard let findResponse = message.asCFindResponse() else {
+                        throw DICOMNetworkError.decodingFailed(
+                            "Expected C-FIND-RSP, got \(message.command?.description ?? "unknown")"
+                        )
                     }
-                } else if status.isSuccess {
-                    // Success - query complete
-                    break
-                } else if status.isCancel {
-                    throw QueryCancelledError(partialResults: results)
-                } else if status.isFailure {
-                    // Failure
-                    throw DICOMNetworkError.queryFailed(status)
-                } else {
-                    // Unknown status - treat as completion
-                    break
+                    
+                    // Check the status
+                    let status = findResponse.status
+                    
+                    if status.isPending {
+                        // Pending - parse the data set and add to results
+                        if let dataSetData = message.dataSet {
+                            let parsed = parseQueryResponseElements(data: dataSetData, transferSyntax: transferSyntax)
+                            results.append(GenericQueryResult(attributes: parsed.attributes, level: level,
+                                                              vrs: parsed.vrs, transferSyntaxUID: transferSyntax))
+                        }
+                    } else if status.isSuccess {
+                        // Success - query complete
+                        return results
+                    } else if status.isCancel {
+                        throw QueryCancelledError(partialResults: results)
+                    } else if status.isFailure {
+                        // Failure
+                        throw DICOMNetworkError.queryFailed(status)
+                    } else {
+                        // Unknown status - treat as completion
+                        return results
+                    }
                 }
             }
+        } catch is CancellationError {
+            // Send best-effort C-CANCEL-RQ before propagating cancellation.
+            await association.sendCancelBestEffort(
+                messageIDBeingCancelled: 1,
+                presentationContextID: presentationContextID,
+                maxPDUSize: maxPDUSize
+            )
+            throw CancellationError()
         }
-        
-        return results
     }
     
     /// The PS3.4 C.4.1.2.1 rule: Unique Keys of all levels above `level` must be

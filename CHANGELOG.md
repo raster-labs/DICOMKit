@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-04
+
+### Added
+
+- **DICOMCore & Streaming/Codec Maturation**:
+  - `StreamingDICOMFrameReader` & `BoundedDICOMFile` enhancements: Extended Offset Table (`(7FE0,0001)`/`(7FE0,0002)`), O(1) lazy single-frame disk seeking (`readFrameData(at:)`, `numberOfFrames`, `pixelLocation`), CP-246 undefined-length IVR sequence support in `DICOMParser`, and configurable `PixelDecodeLimits`.
+  - `JLICodec` / `JPEGFrameEnvelope` / `JPEGInterchangeFormat`: complete JPEG baseline/extended/lossless frame envelope & interchange validation (`SOF` geometry/bit-depth verification).
+  - `RLECodec`: strict PS3.5 G.3.1 segment validation and row-boundary-respecting lossless RLE encoding.
+  - `SUVCalculator`: CP-1850 height unit conformance (`leanBodyMassJanmahasatian` in meters) and clinical edge-case validation.
+- **DICOMKit Clinical Objects, Tag Editing & De-Identification**:
+  - `WaveformPresentationState` (`WaveformPresentationStateBuilder` / `WaveformPresentationStateParser`) & `Tag+Waveforms` additions.
+  - `GrayscalePresentationStateBuilder` / `GrayscalePresentationStateParser`: PS3.3 C.10-1 `PresentationCreationDate`/`Time`, softcopy VOI/LUT, shutter, and graphic annotation enhancements.
+  - `SegmentationBuilder` / `SegmentationParser`: multi-slice / per-frame functional group (`PerFrameFunctionalGroupsSequence`), binary & fractional segmentation round-trip fidelity.
+  - `SRDocumentBuilder`: `TID 1500` / `TCOORD` / clinical reporting builder refinements.
+  - `TagEditor` & `TagEditRules`: nested `TagPath` sequence item targeting, audit-trailed batch edits, and Original Attributes Sequence (`(0400,0561)`) provenance helpers.
+  - `ConfidentialityEngine` / `Anonymizer` / `PixelRedactor` / `PixelEditor`: PS3.15 2026a Basic Profile & options conformance, CID 7050 `113101` coding, deterministic relational UID remapping, longitudinal date shifting, and pixel-region redaction / entropy verification.
+- **DICOMNetwork High-Level Services & Hardening**:
+  - Unified `TLSConfiguration` support across `VerificationService`, `QueryService`, `RetrieveService`, `StorageService`, `ModalityWorklistService`, `MPPSService`, `StorageCommitmentService`, `StorageSCP`, and `PrintService`.
+  - `DICOMQueryService.findRaw`, `DICOMRetrieveService.getStreaming` / `moveAsync` (C-GET streaming & C-MOVE progress with idle deadlines), `DICOMStorageService.storeStream` (lazy multi-object C-STORE over reused associations with chunked presentation contexts).
+  - `DICOMStorageServer` (`StorageSCP`): `bindHost`, `boundPort`, `pause()`/`resume()`/`pauseAndDrain(timeout:)`, `maxCommandBytes`/`maxDataSetBytes`, `idleTimeout`, `acceptAllStorageSOPClassesByPrefix`, `StorageSCPStatusError`, and custom `associationRejectionReason(for:)`.
+  - `StorageCommitmentService` & `StorageCommitmentSCP`: same-association & reverse-association `N-ACTION`/`N-EVENT-REPORT` reliability, plus `PrintService` Basic Film Session/Box/Image Box/Print Job SCU upgrades.
+  - `MessageAssembler`: bounded command/dataset byte limits and fragment reassembly hardening.
+- **DICOMWeb Pooled Transport & Multipart Utilities**:
+  - `DICOMWeb.HTTPClient`: pooled `URLSession` transport with TLS 1.2/1.3 floor, configurable `maxConnectionsPerHost`, strict redirect control (`followRedirects`, `maxSameOriginGETRedirects`), retry/backoff, and size caps.
+  - `MultipartMIME.extractSinglePart` strict boundary/header extraction and `MultipartMIME.Builder` for STOW-RS.
+
+### Fixed
+
+- Install `NWConnection.stateUpdateHandler` before calling `connection.start(queue:)` across `StorageSCP`, `StorageCommitmentSCP`, and `StorageCommitmentService` so fast loopback `.ready` transitions cannot race and stall association startup.
+- Harden `DICOMConnection.disconnect()`, `DICOMStorageServer.start()`/`.stop()`, `StorageCommitmentServer.stop()`, and `CommitmentNotificationListener.stop()` against already-cancelled `NWConnection`/`NWListener` states and task cancellation so shutdown never hangs or double-resumes continuations.
+
 ## [3.2.1] - 2026-11-16
 
 ### Fixed

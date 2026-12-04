@@ -445,9 +445,10 @@ public class Anonymizer {
     public func deidentify(
         file: DICOMFile,
         options: ConfidentialityProfile.Options = .basic,
-        uidMap: [String: String] = [:]
+        uidMap: [String: String] = [:],
+        uidGenerator: ConfidentialityEngine.UIDGeneratorClosure? = nil
     ) -> (DICOMFile, AnonymizationResult, [String: String]) {
-        var engine = ConfidentialityEngine(options: options, uidMap: uidMap)
+        var engine = ConfidentialityEngine(options: options, uidMap: uidMap, uidGenerator: uidGenerator)
         // Use the residual-PHI-reporting pass: pixels are out of scope for this engine,
         // so burned-in annotation / overlay planes must reach the caller as warnings
         // rather than being silently certified as de-identified.

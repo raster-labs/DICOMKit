@@ -74,6 +74,15 @@ public struct TLSConfiguration: Sendable, Hashable {
     /// The cipher suites offered, in order; nil leaves the choice to Network.framework's
     /// default set. ``modifiedBCP195`` sets the PS3.15 2026a B.13 suites Security exposes.
     public let cipherSuites: [TLSCipherSuite]?
+
+    /// Whether SecTrust evaluation may perform AIA/OCSP network fetches (default: `true`).
+    /// Set to `false` for strictly offline / isolated test trust anchors.
+    public let allowNetworkCertificateFetch: Bool
+
+    /// Whether a TLS server requires the peer to present a client certificate (mTLS).
+    public let requirePeerAuthentication: Bool
+
+    private static let verifyQueue = DispatchQueue(label: "org.dicomkit.network.tls.verify", attributes: .concurrent)
     
     // MARK: - Initialization
     
@@ -84,15 +93,19 @@ public struct TLSConfiguration: Sendable, Hashable {
     ///   - maximumVersion: Maximum TLS protocol version (default: nil, meaning latest)
     ///   - certificateValidation: Certificate validation mode (default: system trust store)
     ///   - applicationProtocols: ALPN protocols to advertise (default: none)
-    ///   - clientIdentity: Client certificate for mutual TLS (default: none)
+    ///   - clientIdentity: Client or server identity for TLS/mTLS (default: none)
     ///   - cipherSuites: Cipher suites to offer, in order (default: nil, Network.framework's set)
+    ///   - allowNetworkCertificateFetch: Permit AIA/OCSP fetches during custom trust evaluation (default: true)
+    ///   - requirePeerAuthentication: Require client certificate on server listeners (default: false)
     public init(
         minimumVersion: TLSProtocolVersion = .tlsProtocol12,
         maximumVersion: TLSProtocolVersion? = nil,
         certificateValidation: CertificateValidation = .system,
         applicationProtocols: [String] = [],
         clientIdentity: ClientIdentity? = nil,
-        cipherSuites: [TLSCipherSuite]? = nil
+        cipherSuites: [TLSCipherSuite]? = nil,
+        allowNetworkCertificateFetch: Bool = true,
+        requirePeerAuthentication: Bool = false
     ) {
         self.minimumVersion = minimumVersion
         self.maximumVersion = maximumVersion
@@ -100,6 +113,8 @@ public struct TLSConfiguration: Sendable, Hashable {
         self.applicationProtocols = applicationProtocols
         self.clientIdentity = clientIdentity
         self.cipherSuites = cipherSuites
+        self.allowNetworkCertificateFetch = allowNetworkCertificateFetch
+        self.requirePeerAuthentication = requirePeerAuthentication
     }
     
     // MARK: - Preset Configurations
@@ -237,7 +252,7 @@ public struct TLSConfiguration: Sendable, Hashable {
                     // Accept all certificates
                     completion(true)
                 },
-                .main
+                Self.verifyQueue
             )
             
         case .pinned(let pinnedCertificates):
@@ -247,6 +262,10 @@ public struct TLSConfiguration: Sendable, Hashable {
         case .custom(let trustRoots):
             // Custom trust roots
             try configureCustomTrustRoots(trustRoots, options: secOptions)
+        }
+
+        if requirePeerAuthentication {
+            sec_protocol_options_set_peer_authentication_required(secOptions, true)
         }
         
         // Restrict the offered cipher suites when a list is given (B.13)
@@ -323,7 +342,7 @@ public struct TLSConfiguration: Sendable, Hashable {
                 
                 completion(matches)
             },
-            .main
+            Self.verifyQueue
         )
     }
     
@@ -334,6 +353,8 @@ public struct TLSConfiguration: Sendable, Hashable {
         guard !trustRoots.isEmpty else {
             throw TLSConfigurationError.noTrustRoots
         }
+        let allowNetwork = allowNetworkCertificateFetch
+        let serverMTLS = requirePeerAuthentication
         
         sec_protocol_options_set_verify_block(
             options,
@@ -349,13 +370,20 @@ public struct TLSConfiguration: Sendable, Hashable {
                 
                 // Only trust the custom anchors, not the system anchors
                 SecTrustSetAnchorCertificatesOnly(trust, true)
+                if !allowNetwork {
+                    SecTrustSetNetworkFetchAllowed(trust, false)
+                }
+                if serverMTLS {
+                    let policy = SecPolicyCreateSSL(false, nil)
+                    SecTrustSetPolicies(trust, policy)
+                }
                 
                 // Evaluate trust
                 var error: CFError?
                 let trusted = SecTrustEvaluateWithError(trust, &error)
                 completion(trusted)
             },
-            .main
+            Self.verifyQueue
         )
     }
     
@@ -605,7 +633,7 @@ public enum CertificateValidation: Sendable, Hashable {
 public struct ClientIdentity: @unchecked Sendable, Hashable {
     
     /// The source of the client identity
-    public enum Source: Hashable {
+    public enum Source: @unchecked Sendable, Hashable {
         /// Load identity from PKCS#12 data
         case pkcs12(data: Data, password: String)
         

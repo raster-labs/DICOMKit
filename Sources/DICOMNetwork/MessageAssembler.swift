@@ -21,25 +21,45 @@ public final class MessageAssembler: @unchecked Sendable {
     
     /// Whether the command is complete
     private var commandComplete = false
+
+    /// Cached decoded command set once `commandComplete` becomes true
+    private var decodedCommandSet: CommandSet?
     
     /// Whether the data set is complete (or not expected)
     private var dataSetComplete = false
+
+    /// Optional cumulative byte cap for command PDV fragments (default: 64 KiB)
+    public let maxCommandBytes: Int?
+
+    /// Optional cumulative byte cap for data set PDV fragments (`nil` = unbounded)
+    public let maxDataSetBytes: Int?
     
     /// Lock for thread-safe operations
     private let lock = NSLock()
     
-    /// Creates a new message assembler
-    public init() {}
+    /// Creates a new message assembler with optional cumulative byte bounds.
+    ///
+    /// - Parameters:
+    ///   - maxCommandBytes: Cumulative byte ceiling for command fragments (default: 64 KiB, `nil` for unbounded).
+    ///   - maxDataSetBytes: Cumulative byte ceiling for data set fragments (default: `nil` for unbounded).
+    public init(maxCommandBytes: Int? = 64 * 1024, maxDataSetBytes: Int? = nil) {
+        self.maxCommandBytes = maxCommandBytes
+        self.maxDataSetBytes = maxDataSetBytes
+    }
     
     /// Resets the assembler state
     public func reset() {
         lock.lock()
         defer { lock.unlock() }
-        
+        resetLocked()
+    }
+
+    private func resetLocked() {
         commandBuffer = Data()
         dataSetBuffer = Data()
         currentContextID = nil
         commandComplete = false
+        decodedCommandSet = nil
         dataSetComplete = false
     }
     
@@ -47,7 +67,7 @@ public final class MessageAssembler: @unchecked Sendable {
     ///
     /// - Parameter pdv: The Presentation Data Value to add
     /// - Returns: An assembled message if complete, nil otherwise
-    /// - Throws: `DICOMNetworkError.decodingFailed` if PDV is invalid
+    /// - Throws: `DICOMNetworkError.decodingFailed` or `DICOMNetworkError.limitExceeded` if PDV is invalid
     public func addPDV(_ pdv: PresentationDataValue) throws -> AssembledMessage? {
         lock.lock()
         defer { lock.unlock() }
@@ -55,6 +75,7 @@ public final class MessageAssembler: @unchecked Sendable {
         // Check context ID consistency
         if let ctxID = currentContextID {
             guard pdv.presentationContextID == ctxID else {
+                resetLocked()
                 throw DICOMNetworkError.decodingFailed(
                     "Context ID mismatch: expected \(ctxID), got \(pdv.presentationContextID)"
                 )
@@ -64,11 +85,41 @@ public final class MessageAssembler: @unchecked Sendable {
         }
         
         if pdv.isCommand {
+            guard !commandComplete else {
+                resetLocked()
+                throw DICOMNetworkError.decodingFailed("Received unexpected command PDV after command completion")
+            }
+            if let limit = maxCommandBytes, commandBuffer.count + pdv.data.count > limit {
+                resetLocked()
+                throw DICOMNetworkError.limitExceeded(
+                    "DIMSE command payload exceeded cumulative limit of \(limit) bytes"
+                )
+            }
             commandBuffer.append(pdv.data)
             if pdv.isLastFragment {
                 commandComplete = true
+                do {
+                    decodedCommandSet = try CommandSet.decode(from: commandBuffer)
+                } catch {
+                    resetLocked()
+                    throw error
+                }
             }
         } else {
+            guard commandComplete, let cmd = decodedCommandSet else {
+                resetLocked()
+                throw DICOMNetworkError.decodingFailed("Received data set PDV before complete command set")
+            }
+            guard cmd.hasDataSet else {
+                resetLocked()
+                throw DICOMNetworkError.decodingFailed("Received unexpected data set PDV for command without data set")
+            }
+            if let limit = maxDataSetBytes, dataSetBuffer.count + pdv.data.count > limit {
+                resetLocked()
+                throw DICOMNetworkError.limitExceeded(
+                    "DIMSE data set payload exceeded cumulative limit of \(limit) bytes"
+                )
+            }
             dataSetBuffer.append(pdv.data)
             if pdv.isLastFragment {
                 dataSetComplete = true
@@ -76,17 +127,12 @@ public final class MessageAssembler: @unchecked Sendable {
         }
         
         // Check if message is complete
-        if commandComplete {
-            // Decode command to check if data set is expected
-            let commandSet = try CommandSet.decode(from: commandBuffer)
-            
+        if commandComplete, let commandSet = decodedCommandSet {
             if commandSet.hasDataSet {
-                // Need data set
                 if dataSetComplete {
                     return makeAssembledMessage(commandSet: commandSet)
                 }
             } else {
-                // No data set expected
                 dataSetComplete = true
                 return makeAssembledMessage(commandSet: commandSet)
             }
@@ -95,21 +141,27 @@ public final class MessageAssembler: @unchecked Sendable {
         return nil
     }
     
+    /// Adds multiple PDVs from a P-DATA-TF PDU and returns ALL complete messages produced.
+    ///
+    /// Unlike ``addPDVs(from:)``, this never discards earlier messages when a single
+    /// P-DATA-TF PDU carries more than one complete DIMSE message.
+    public func addAllPDVs(from dataTransferPDU: DataTransferPDU) throws -> [AssembledMessage] {
+        var messages: [AssembledMessage] = []
+        for pdv in dataTransferPDU.presentationDataValues {
+            if let message = try addPDV(pdv) {
+                messages.append(message)
+            }
+        }
+        return messages
+    }
+
     /// Adds multiple PDVs from a P-DATA-TF PDU
     ///
     /// - Parameter dataTransferPDU: The P-DATA-TF PDU
     /// - Returns: An assembled message if complete, nil otherwise
-    /// - Throws: `DICOMNetworkError.decodingFailed` if PDV is invalid
+    /// - Throws: `DICOMNetworkError.decodingFailed` or `DICOMNetworkError.limitExceeded` if PDV is invalid
     public func addPDVs(from dataTransferPDU: DataTransferPDU) throws -> AssembledMessage? {
-        var result: AssembledMessage? = nil
-        
-        for pdv in dataTransferPDU.presentationDataValues {
-            if let message = try addPDV(pdv) {
-                result = message
-            }
-        }
-        
-        return result
+        return try addAllPDVs(from: dataTransferPDU).last
     }
     
     /// Creates the assembled message and resets state
@@ -121,11 +173,7 @@ public final class MessageAssembler: @unchecked Sendable {
         )
         
         // Reset for next message
-        commandBuffer = Data()
-        dataSetBuffer = Data()
-        currentContextID = nil
-        commandComplete = false
-        dataSetComplete = false
+        resetLocked()
         
         return message
     }
@@ -223,6 +271,48 @@ public struct AssembledMessage: Sendable {
     public func asCCancelRequest() -> CCancelRequest? {
         guard commandSet.command == .cCancelRequest else { return nil }
         return CCancelRequest(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-EVENT-REPORT request from this message
+    public func asNEventReportRequest() -> NEventReportRequest? {
+        guard commandSet.command == .nEventReportRequest else { return nil }
+        return NEventReportRequest(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-EVENT-REPORT response from this message
+    public func asNEventReportResponse() -> NEventReportResponse? {
+        guard commandSet.command == .nEventReportResponse else { return nil }
+        return NEventReportResponse(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-GET response from this message
+    public func asNGetResponse() -> NGetResponse? {
+        guard commandSet.command == .nGetResponse else { return nil }
+        return NGetResponse(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-SET response from this message
+    public func asNSetResponse() -> NSetResponse? {
+        guard commandSet.command == .nSetResponse else { return nil }
+        return NSetResponse(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-ACTION response from this message
+    public func asNActionResponse() -> NActionResponse? {
+        guard commandSet.command == .nActionResponse else { return nil }
+        return NActionResponse(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-CREATE response from this message
+    public func asNCreateResponse() -> NCreateResponse? {
+        guard commandSet.command == .nCreateResponse else { return nil }
+        return NCreateResponse(commandSet: commandSet, presentationContextID: presentationContextID)
+    }
+
+    /// Creates an N-DELETE response from this message
+    public func asNDeleteResponse() -> NDeleteResponse? {
+        guard commandSet.command == .nDeleteResponse else { return nil }
+        return NDeleteResponse(commandSet: commandSet, presentationContextID: presentationContextID)
     }
 }
 

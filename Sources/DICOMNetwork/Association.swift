@@ -68,6 +68,15 @@ public struct AssociationConfiguration: Sendable, Hashable {
     ///
     /// Reference: PS3.7 Section D.3.3.7 - User Identity Negotiation
     public let userIdentity: UserIdentity?
+
+    /// Optional cumulative byte cap for incoming DIMSE command sets (default: 64 KiB)
+    public let maxCommandBytes: Int?
+
+    /// Optional cumulative byte cap for incoming DIMSE data sets (`nil` = unbounded)
+    public let maxDataSetBytes: Int?
+
+    /// Optional per-PDU DIMSE read timeout in seconds (`nil` = wait until peer closes or task cancels)
+    public let readTimeout: TimeInterval?
     
     /// Creates association configuration
     ///
@@ -110,7 +119,44 @@ public struct AssociationConfiguration: Sendable, Hashable {
         self.tlsConfiguration = tlsEnabled ? .default : nil
         #endif
         self.userIdentity = userIdentity
+        self.maxCommandBytes = 64 * 1024
+        self.maxDataSetBytes = nil
+        self.readTimeout = nil
     }
+
+    #if !canImport(Network)
+    public init(
+        callingAETitle: AETitle,
+        calledAETitle: AETitle,
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        maxPDUSize: UInt32 = defaultMaxPDUSize,
+        implementationClassUID: String,
+        implementationVersionName: String? = nil,
+        timeout: TimeInterval = 30,
+        artimTimeout: TimeInterval? = 30,
+        tlsEnabled: Bool = false,
+        userIdentity: UserIdentity? = nil,
+        maxCommandBytes: Int? = 64 * 1024,
+        maxDataSetBytes: Int? = nil,
+        readTimeout: TimeInterval? = nil
+    ) {
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
+        self.host = host
+        self.port = port
+        self.maxPDUSize = maxPDUSize
+        self.implementationClassUID = implementationClassUID
+        self.implementationVersionName = implementationVersionName
+        self.timeout = timeout
+        self.artimTimeout = artimTimeout
+        self.tlsEnabled = tlsEnabled
+        self.userIdentity = userIdentity
+        self.maxCommandBytes = maxCommandBytes
+        self.maxDataSetBytes = maxDataSetBytes
+        self.readTimeout = readTimeout
+    }
+    #endif
 
     #if canImport(Network)
     /// Creates association configuration with an exact TLS policy.
@@ -138,7 +184,10 @@ public struct AssociationConfiguration: Sendable, Hashable {
         timeout: TimeInterval = 30,
         artimTimeout: TimeInterval? = 30,
         tlsConfiguration: TLSConfiguration?,
-        userIdentity: UserIdentity? = nil
+        userIdentity: UserIdentity? = nil,
+        maxCommandBytes: Int? = 64 * 1024,
+        maxDataSetBytes: Int? = nil,
+        readTimeout: TimeInterval? = nil
     ) {
         self.callingAETitle = callingAETitle
         self.calledAETitle = calledAETitle
@@ -152,6 +201,9 @@ public struct AssociationConfiguration: Sendable, Hashable {
         self.tlsConfiguration = tlsConfiguration
         self.tlsEnabled = tlsConfiguration != nil
         self.userIdentity = userIdentity
+        self.maxCommandBytes = maxCommandBytes
+        self.maxDataSetBytes = maxDataSetBytes
+        self.readTimeout = readTimeout
     }
     #endif
 }
@@ -518,13 +570,60 @@ public final class Association: @unchecked Sendable {
         _ = stateMachine.handleEvent(.dataTransferSent)
     }
     
-    /// Receives data from the remote peer
+    /// Sends a best-effort `C-CANCEL-RQ` on an uncancelled detached task with a short deadline
+    /// so caller task cancellation does not abort `DICOMConnection.send` before transmitting the cancel PDU.
+    internal func sendCancelBestEffort(
+        messageIDBeingCancelled: UInt16,
+        presentationContextID: UInt8,
+        maxPDUSize: UInt32,
+        timeout: TimeInterval = 2.0
+    ) async {
+        let cancelReq = CCancelRequest(
+            messageIDBeingCancelled: messageIDBeingCancelled,
+            presentationContextID: presentationContextID
+        )
+        let fragmenter = MessageFragmenter(maxPDUSize: maxPDUSize)
+        let pdus = fragmenter.fragmentMessage(
+            commandSet: cancelReq.commandSet,
+            dataSet: nil,
+            presentationContextID: presentationContextID
+        )
+        let effectiveTimeout = (timeout.isFinite && timeout > 0) ? min(timeout, 10.0) : 2.0
+        let task = Task.detached(priority: .utility) {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for pdu in pdus {
+                        for pdv in pdu.presentationDataValues {
+                            try await self.send(pdv: pdv)
+                        }
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(effectiveTimeout))
+                    throw CancellationError()
+                }
+                _ = try await group.next()
+                group.cancelAll()
+            }
+        }
+        _ = await task.result
+    }
+
+    /// Receives data from the remote peer, honoring `configuration.readTimeout` when set.
     ///
     /// - Returns: The received P-DATA-TF PDU
     /// - Throws: `DICOMNetworkError.invalidState` if not in established state
     /// - Throws: `DICOMNetworkError.associationAborted` if abort is received
     /// - Throws: `DICOMNetworkError.connectionClosed` if release is received
+    /// - Throws: `DICOMNetworkError.operationTimeout` if `configuration.readTimeout` expires
     public func receive() async throws -> DataTransferPDU {
+        if let readTimeout = configuration.readTimeout, readTimeout.isFinite, readTimeout > 0 {
+            return try await receive(timeout: readTimeout)
+        }
+        return try await receiveUnbounded()
+    }
+
+    private func receiveUnbounded() async throws -> DataTransferPDU {
         guard state == .established else {
             throw DICOMNetworkError.invalidState("Cannot receive data: association not established")
         }
@@ -567,6 +666,34 @@ public final class Association: @unchecked Sendable {
                 expected: .dataTransfer,
                 received: pdu.pduType
             )
+        }
+    }
+
+    /// Receives a P-DATA-TF PDU with an explicit idle/read timeout in seconds.
+    ///
+    /// Throws `DICOMNetworkError.operationTimeout` if no PDU arrives before `timeout` elapses.
+    public func receive(timeout: TimeInterval) async throws -> DataTransferPDU {
+        guard timeout.isFinite && timeout > 0 else {
+            return try await receiveUnbounded()
+        }
+        let clampedSeconds = min(timeout, 365.0 * 86_400.0)
+        return try await withThrowingTaskGroup(of: DataTransferPDU.self) { group in
+            group.addTask {
+                try await self.receiveUnbounded()
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(clampedSeconds))
+                throw DICOMNetworkError.operationTimeout(
+                    type: .read,
+                    duration: timeout,
+                    operation: "DIMSE receive"
+                )
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw DICOMNetworkError.connectionClosed
+            }
+            return first
         }
     }
     

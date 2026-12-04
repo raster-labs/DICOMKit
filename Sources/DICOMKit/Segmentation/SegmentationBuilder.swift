@@ -126,29 +126,45 @@ public final class SegmentationBuilder {
 
     private var segments: [SegmentData] = []
     private var sourceImages: [SourceImageReference] = []
+    private var explicitReferencedSeries: [SegmentationReferencedSeries] = []
     private var labelmapFrames: [LabelmapFrame] = []
+    private var binaryFrames: [BinaryFrame] = []
 
     // MARK: - Internal Types
 
     private struct SegmentData {
         let segment: Segment
-        /// Frame pixel data for BINARY/FRACTIONAL; empty for LABELMAP, whose frames are
-        /// held in `labelmapFrames`
+        /// Frame pixel data for single-frame BINARY/FRACTIONAL; empty for LABELMAP or
+        /// multi-frame BINARY whose frames are held in `labelmapFrames` / `binaryFrames`
         let pixelData: Data
         /// The display colour as given, for a PALETTE COLOR LABELMAP's lookup table
         var color: (r: UInt8, g: UInt8, b: UInt8)? = nil
+        var imagePositionPatient: [Double]? = nil
+        var imageOrientationPatient: [Double]? = nil
+        var derivationImage: DerivationImage? = nil
+    }
+
+    private struct BinaryFrame {
+        let segmentNumber: Int
+        let packedData: Data
+        let imagePositionPatient: [Double]?
+        let imageOrientationPatient: [Double]?
+        let derivationImage: DerivationImage?
+        let inStackPositionNumber: Int?
     }
 
     private struct LabelmapFrame {
         let labels: [UInt16]
         let imagePositionPatient: [Double]?
         let imageOrientationPatient: [Double]?
+        let derivationImage: DerivationImage?
     }
     
     private struct SourceImageReference {
         let sopClassUID: String
         let sopInstanceUID: String
         let frameNumber: Int?
+        let seriesInstanceUID: String?
     }
     
     // MARK: - Initialization
@@ -373,7 +389,10 @@ public final class SegmentationBuilder {
         trackingUID: String? = nil,
         color: (r: UInt8, g: UInt8, b: UInt8)? = nil,
         algorithmType: SegmentAlgorithmType? = nil,
-        algorithmName: String? = nil
+        algorithmName: String? = nil,
+        imagePositionPatient: [Double]? = nil,
+        imageOrientationPatient: [Double]? = nil,
+        derivationImage: DerivationImage? = nil
     ) throws -> Self {
         // Validate segmentation type
         guard segmentationType == .binary else {
@@ -387,6 +406,12 @@ public final class SegmentationBuilder {
         }
         guard mask.count == expectedPixels else {
             throw SegmentationBuilderError.invalidMaskDimensions(expected: expectedPixels, got: mask.count)
+        }
+        if let position = imagePositionPatient, position.count != 3 {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Image Position (Patient) needs 3 values, got \(position.count)")
+        }
+        if let orientation = imageOrientationPatient, orientation.count != 6 {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Image Orientation (Patient) needs 6 values, got \(orientation.count)")
         }
         
         // Validate binary values
@@ -423,8 +448,112 @@ public final class SegmentationBuilder {
         let packedData = packBinaryMask(mask)
         
         // Store segment data
-        segments.append(SegmentData(segment: segment, pixelData: packedData))
+        segments.append(SegmentData(
+            segment: segment,
+            pixelData: packedData,
+            imagePositionPatient: imagePositionPatient,
+            imageOrientationPatient: imageOrientationPatient,
+            derivationImage: derivationImage
+        ))
         
+        return self
+    }
+
+    /// Declares a BINARY segment without attaching pixel data yet so multiple 2D slice
+    /// frames can be appended via ``addBinaryFrame(segmentNumber:mask:imagePositionPatient:imageOrientationPatient:derivationImage:inStackPositionNumber:)``.
+    @discardableResult
+    public func addBinarySegmentDefinition(
+        number: Int,
+        label: String,
+        description: String? = nil,
+        category: CodedConcept? = nil,
+        type: CodedConcept? = nil,
+        typeModifier: CodedConcept? = nil,
+        anatomicRegion: CodedConcept? = nil,
+        anatomicRegionModifier: CodedConcept? = nil,
+        trackingID: String? = nil,
+        trackingUID: String? = nil,
+        color: (r: UInt8, g: UInt8, b: UInt8)? = nil,
+        algorithmType: SegmentAlgorithmType? = nil,
+        algorithmName: String? = nil
+    ) throws -> Self {
+        guard segmentationType == .binary else {
+            throw SegmentationBuilderError.invalidSegmentationType(expected: .binary, got: segmentationType)
+        }
+        guard segments.contains(where: { $0.segment.segmentNumber == number }) == false else {
+            throw SegmentationBuilderError.duplicateSegmentNumber(number)
+        }
+        if segments.contains(where: { !$0.pixelData.isEmpty }) {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Cannot mix addBinarySegment and addBinarySegmentDefinition in the same SegmentationBuilder")
+        }
+        try validateSegmentNumber(number)
+        let cieLabColor = color.map { rgbToCIELab(r: $0.r, g: $0.g, b: $0.b) }
+        let segment = Segment(
+            segmentNumber: number,
+            segmentLabel: label,
+            segmentDescription: description,
+            segmentAlgorithmType: algorithmType,
+            segmentAlgorithmName: algorithmName,
+            category: category,
+            type: type,
+            typeModifier: typeModifier,
+            anatomicRegion: anatomicRegion,
+            anatomicRegionModifier: anatomicRegionModifier,
+            recommendedDisplayCIELabValue: cieLabColor,
+            trackingID: trackingID,
+            trackingUID: trackingUID
+        )
+        segments.append(SegmentData(segment: segment, pixelData: Data()))
+        return self
+    }
+
+    /// Appends one slice frame to a multi-frame BINARY segmentation referencing a segment
+    /// registered via ``addBinarySegmentDefinition``.
+    @discardableResult
+    public func addBinaryFrame(
+        segmentNumber: Int,
+        mask: [UInt8],
+        imagePositionPatient: [Double]? = nil,
+        imageOrientationPatient: [Double]? = nil,
+        derivationImage: DerivationImage? = nil,
+        inStackPositionNumber: Int? = nil
+    ) throws -> Self {
+        guard segmentationType == .binary else {
+            throw SegmentationBuilderError.invalidSegmentationType(expected: .binary, got: segmentationType)
+        }
+        guard segments.contains(where: { $0.segment.segmentNumber == segmentNumber }) else {
+            throw SegmentationBuilderError.invalidSegmentNumber(segmentNumber)
+        }
+        if segments.contains(where: { !$0.pixelData.isEmpty }) {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Cannot mix addBinarySegment and addBinaryFrame in the same SegmentationBuilder")
+        }
+        let (expectedPixels, overflow) = rows.multipliedReportingOverflow(by: columns)
+        guard rows > 0, columns > 0, !overflow else {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Invalid binary frame dimensions")
+        }
+        guard mask.count == expectedPixels else {
+            throw SegmentationBuilderError.invalidMaskDimensions(expected: expectedPixels, got: mask.count)
+        }
+        if let position = imagePositionPatient, position.count != 3 {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Image Position (Patient) needs 3 values, got \(position.count)")
+        }
+        if let orientation = imageOrientationPatient, orientation.count != 6 {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Image Orientation (Patient) needs 6 values, got \(orientation.count)")
+        }
+        for (index, value) in mask.enumerated() {
+            guard value == 0 || value == 1 else {
+                throw SegmentationBuilderError.invalidBinaryValue(Int(value), index: index)
+            }
+        }
+        let packedData = packBinaryMask(mask)
+        binaryFrames.append(BinaryFrame(
+            segmentNumber: segmentNumber,
+            packedData: packedData,
+            imagePositionPatient: imagePositionPatient,
+            imageOrientationPatient: imageOrientationPatient,
+            derivationImage: derivationImage,
+            inStackPositionNumber: inStackPositionNumber
+        ))
         return self
     }
     
@@ -460,7 +589,10 @@ public final class SegmentationBuilder {
         fractionalType: SegmentationFractionalType,
         maxValue: Int,
         algorithmType: SegmentAlgorithmType? = nil,
-        algorithmName: String? = nil
+        algorithmName: String? = nil,
+        imagePositionPatient: [Double]? = nil,
+        imageOrientationPatient: [Double]? = nil,
+        derivationImage: DerivationImage? = nil
     ) throws -> Self {
         // Validate segmentation type
         guard segmentationType == .fractional else {
@@ -471,6 +603,12 @@ public final class SegmentationBuilder {
         let expectedPixels = rows * columns
         guard mask.count == expectedPixels else {
             throw SegmentationBuilderError.invalidMaskDimensions(expected: expectedPixels, got: mask.count)
+        }
+        if let position = imagePositionPatient, position.count != 3 {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Image Position (Patient) needs 3 values, got \(position.count)")
+        }
+        if let orientation = imageOrientationPatient, orientation.count != 6 {
+            throw SegmentationBuilderError.invalidPlaneGeometry("Image Orientation (Patient) needs 6 values, got \(orientation.count)")
         }
         
         // Validate max fractional value
@@ -507,7 +645,13 @@ public final class SegmentationBuilder {
         let scaledData = scaleFractionalMask(mask, to: bitsAllocated, maxValue: maxValue)
         
         // Store segment data
-        segments.append(SegmentData(segment: segment, pixelData: scaledData))
+        segments.append(SegmentData(
+            segment: segment,
+            pixelData: scaledData,
+            imagePositionPatient: imagePositionPatient,
+            imageOrientationPatient: imageOrientationPatient,
+            derivationImage: derivationImage
+        ))
         
         return self
     }
@@ -587,7 +731,8 @@ public final class SegmentationBuilder {
     public func addLabelmapFrame(
         _ labels: [UInt16],
         imagePositionPatient: [Double]? = nil,
-        imageOrientationPatient: [Double]? = nil
+        imageOrientationPatient: [Double]? = nil,
+        derivationImage: DerivationImage? = nil
     ) throws -> Self {
         guard segmentationType == .labelmap else {
             throw SegmentationBuilderError.invalidSegmentationType(expected: .labelmap, got: segmentationType)
@@ -605,7 +750,8 @@ public final class SegmentationBuilder {
         labelmapFrames.append(LabelmapFrame(
             labels: labels,
             imagePositionPatient: imagePositionPatient,
-            imageOrientationPatient: imageOrientationPatient
+            imageOrientationPatient: imageOrientationPatient,
+            derivationImage: derivationImage
         ))
         return self
     }
@@ -620,18 +766,35 @@ public final class SegmentationBuilder {
     ///   - sopClassUID: SOP Class UID of the source image
     ///   - sopInstanceUID: SOP Instance UID of the source image
     ///   - frameNumber: Optional frame number for multi-frame sources
+    ///   - seriesInstanceUID: Optional Series Instance UID of the source image (defaults to the segmentation series UID if omitted)
     /// - Returns: Updated builder
     @discardableResult
     public func addSourceImage(
         sopClassUID: String,
         sopInstanceUID: String,
-        frameNumber: Int? = nil
+        frameNumber: Int? = nil,
+        seriesInstanceUID: String? = nil
     ) -> Self {
         sourceImages.append(SourceImageReference(
             sopClassUID: sopClassUID,
             sopInstanceUID: sopInstanceUID,
-            frameNumber: frameNumber
+            frameNumber: frameNumber,
+            seriesInstanceUID: seriesInstanceUID
         ))
+        return self
+    }
+
+    /// Appends a complete source `SegmentationReferencedSeries` entry (preserving source series UID).
+    @discardableResult
+    public func addReferencedSeries(_ series: SegmentationReferencedSeries) -> Self {
+        explicitReferencedSeries.append(series)
+        return self
+    }
+
+    /// Replaces the explicit referenced series list.
+    @discardableResult
+    public func setReferencedSeries(_ series: [SegmentationReferencedSeries]) -> Self {
+        explicitReferencedSeries = series
         return self
     }
     
@@ -696,35 +859,83 @@ public final class SegmentationBuilder {
             maxFractionalValue = nil
             fractionalType = nil
             let (pixelsPerFrame, dimensionOverflow) = rows.multipliedReportingOverflow(by: columns)
-            let (totalBits, countOverflow) = pixelsPerFrame.multipliedReportingOverflow(by: sortedSegments.count)
-            guard rows > 0, columns > 0, !dimensionOverflow, !countOverflow else {
-                throw SegmentationBuilderError.invalidPlaneGeometry("Binary frame size overflow")
-            }
-            let byteCount = totalBits / 8 + (totalBits % 8 == 0 ? 0 : 1)
-            combinedPixelData = Data(count: byteCount + byteCount % 2)
-            // Segment masks are individually packed internally; concatenate only
-            // their meaningful bits, not their trailing byte padding.
-            for (frame, segmentData) in sortedSegments.enumerated() {
-                for pixel in 0..<pixelsPerFrame {
-                    if (segmentData.pixelData[pixel / 8] >> (pixel % 8)) & 1 != 0 {
-                        let bit = frame * pixelsPerFrame + pixel
-                        combinedPixelData[bit / 8] |= 1 << (bit % 8)
+            if !binaryFrames.isEmpty {
+                if sortedSegments.contains(where: { !$0.pixelData.isEmpty }) {
+                    throw SegmentationBuilderError.invalidPlaneGeometry("Cannot mix single-frame addBinarySegment and multi-frame addBinaryFrame in the same SegmentationBuilder")
+                }
+                let declaredSegmentNumbers = Set(sortedSegments.map { $0.segment.segmentNumber })
+                for frame in binaryFrames {
+                    guard declaredSegmentNumbers.contains(frame.segmentNumber) else {
+                        throw SegmentationBuilderError.invalidSegmentNumber(frame.segmentNumber)
                     }
                 }
-            }
-            numberOfFrames = sortedSegments.count
-            segmentsOverlap = nil
-            finalPixelPaddingValue = nil
-            perFrameFunctionalGroups = sortedSegments.map { segmentData in
-                FunctionalGroup(
-                    segmentIdentification: SegmentIdentification(
-                        referencedSegmentNumber: segmentData.segment.segmentNumber
-                    ),
-                    derivationImage: nil,
-                    frameContent: nil,
-                    planePosition: nil,
-                    planeOrientation: nil
-                )
+                let (totalBits, countOverflow) = pixelsPerFrame.multipliedReportingOverflow(by: binaryFrames.count)
+                guard rows > 0, columns > 0, !dimensionOverflow, !countOverflow else {
+                    throw SegmentationBuilderError.invalidPlaneGeometry("Binary frame size overflow")
+                }
+                let byteCount = totalBits / 8 + (totalBits % 8 == 0 ? 0 : 1)
+                combinedPixelData = Data(count: byteCount + byteCount % 2)
+                for (frameIdx, frame) in binaryFrames.enumerated() {
+                    for pixel in 0..<pixelsPerFrame {
+                        if (frame.packedData[pixel / 8] >> (pixel % 8)) & 1 != 0 {
+                            let bit = frameIdx * pixelsPerFrame + pixel
+                            combinedPixelData[bit / 8] |= 1 << (bit % 8)
+                        }
+                    }
+                }
+                numberOfFrames = binaryFrames.count
+                segmentsOverlap = nil
+                finalPixelPaddingValue = nil
+                perFrameFunctionalGroups = binaryFrames.enumerated().map { idx, frame in
+                    let stackPos = frame.inStackPositionNumber ?? (idx + 1)
+                    return FunctionalGroup(
+                        segmentIdentification: SegmentIdentification(
+                            referencedSegmentNumber: frame.segmentNumber
+                        ),
+                        derivationImage: frame.derivationImage,
+                        frameContent: FrameContent(
+                            dimensionIndexValues: [frame.segmentNumber, stackPos],
+                            stackID: "1",
+                            inStackPositionNumber: stackPos
+                        ),
+                        planePosition: frame.imagePositionPatient.map { PlanePosition(imagePositionPatient: $0) },
+                        planeOrientation: frame.imageOrientationPatient.map { PlaneOrientation(imageOrientationPatient: $0) }
+                    )
+                }
+            } else {
+                if sortedSegments.contains(where: { $0.pixelData.isEmpty }) {
+                    throw SegmentationBuilderError.noFramesAdded
+                }
+                let (totalBits, countOverflow) = pixelsPerFrame.multipliedReportingOverflow(by: sortedSegments.count)
+                guard rows > 0, columns > 0, !dimensionOverflow, !countOverflow else {
+                    throw SegmentationBuilderError.invalidPlaneGeometry("Binary frame size overflow")
+                }
+                let byteCount = totalBits / 8 + (totalBits % 8 == 0 ? 0 : 1)
+                combinedPixelData = Data(count: byteCount + byteCount % 2)
+                // Segment masks are individually packed internally; concatenate only
+                // their meaningful bits, not their trailing byte padding.
+                for (frame, segmentData) in sortedSegments.enumerated() {
+                    for pixel in 0..<pixelsPerFrame {
+                        if (segmentData.pixelData[pixel / 8] >> (pixel % 8)) & 1 != 0 {
+                            let bit = frame * pixelsPerFrame + pixel
+                            combinedPixelData[bit / 8] |= 1 << (bit % 8)
+                        }
+                    }
+                }
+                numberOfFrames = sortedSegments.count
+                segmentsOverlap = nil
+                finalPixelPaddingValue = nil
+                perFrameFunctionalGroups = sortedSegments.map { segmentData in
+                    FunctionalGroup(
+                        segmentIdentification: SegmentIdentification(
+                            referencedSegmentNumber: segmentData.segment.segmentNumber
+                        ),
+                        derivationImage: segmentData.derivationImage,
+                        frameContent: nil,
+                        planePosition: segmentData.imagePositionPatient.map { PlanePosition(imagePositionPatient: $0) },
+                        planeOrientation: segmentData.imageOrientationPatient.map { PlaneOrientation(imageOrientationPatient: $0) }
+                    )
+                }
             }
 
         case .fractional:
@@ -748,10 +959,10 @@ public final class SegmentationBuilder {
                     segmentIdentification: SegmentIdentification(
                         referencedSegmentNumber: segmentData.segment.segmentNumber
                     ),
-                    derivationImage: nil,
+                    derivationImage: segmentData.derivationImage,
                     frameContent: nil,
-                    planePosition: nil,
-                    planeOrientation: nil
+                    planePosition: segmentData.imagePositionPatient.map { PlanePosition(imagePositionPatient: $0) },
+                    planeOrientation: segmentData.imageOrientationPatient.map { PlaneOrientation(imageOrientationPatient: $0) }
                 )
             }
 
@@ -808,7 +1019,7 @@ public final class SegmentationBuilder {
             perFrameFunctionalGroups = labelmapFrames.enumerated().map { frameIndex, frame in
                 FunctionalGroup(
                     segmentIdentification: nil,
-                    derivationImage: nil,
+                    derivationImage: frame.derivationImage,
                     frameContent: FrameContent(
                         dimensionIndexValues: [frameIndex + 1],
                         stackID: "1",
@@ -861,23 +1072,40 @@ public final class SegmentationBuilder {
             }
         }
 
-        // Build referenced series
-        let referencedSeries: [SegmentationReferencedSeries]
-        if !sourceImages.isEmpty {
-            // Group by series (for simplicity, assume all from same series)
-            let instances = sourceImages.map { ref in
+        // Build referenced series, preserving insertion order and honoring explicit source series UIDs
+        var seriesOrder: [String] = []
+        var instancesBySeries: [String: [SegmentationReferencedInstance]] = [:]
+        var seenKeyBySeries: [String: Set<String>] = [:]
+        func appendInstance(_ inst: SegmentationReferencedInstance, toSeries sUID: String) {
+            if instancesBySeries[sUID] == nil {
+                seriesOrder.append(sUID)
+                instancesBySeries[sUID] = []
+                seenKeyBySeries[sUID] = []
+            }
+            let dedupKey = "\(inst.sopClassUID)|\(inst.sopInstanceUID)|\(inst.referencedFrameNumbers?.map(String.init).joined(separator: ",") ?? "")"
+            if seenKeyBySeries[sUID]?.insert(dedupKey).inserted == true {
+                instancesBySeries[sUID]?.append(inst)
+            }
+        }
+        for explicit in explicitReferencedSeries {
+            for inst in explicit.referencedInstances {
+                appendInstance(inst, toSeries: explicit.seriesInstanceUID)
+            }
+        }
+        for ref in sourceImages {
+            let targetSeries = (ref.seriesInstanceUID?.isEmpty == false) ? ref.seriesInstanceUID! : seriesInstanceUID
+            appendInstance(
                 SegmentationReferencedInstance(
                     sopClassUID: ref.sopClassUID,
                     sopInstanceUID: ref.sopInstanceUID,
                     referencedFrameNumbers: ref.frameNumber.map { [$0] }
-                )
-            }
-            referencedSeries = [SegmentationReferencedSeries(
-                seriesInstanceUID: seriesInstanceUID,
-                referencedInstances: instances
-            )]
-        } else {
-            referencedSeries = []
+                ),
+                toSeries: targetSeries
+            )
+        }
+        let referencedSeries: [SegmentationReferencedSeries] = seriesOrder.compactMap { sUID in
+            guard let insts = instancesBySeries[sUID], !insts.isEmpty else { return nil }
+            return SegmentationReferencedSeries(seriesInstanceUID: sUID, referencedInstances: insts)
         }
         
         // Build the Segmentation object. The SOP Class follows PS3.4 B.5.1.25:
@@ -1425,6 +1653,7 @@ extension Segmentation {
 
         // Pixel Data (7FE0,0010): OB for 1- and 8-bit cells, OW for 16-bit
         dataSet[.pixelData] = DataElement.data(tag: .pixelData, vr: bitsAllocated > 8 ? .OW : .OB, data: pixelData)
+        dataSet.setUTF8SpecificCharacterSetIfNeeded()
 
         return dataSet
     }
@@ -1648,7 +1877,7 @@ extension Segmentation {
 /// A Segmentation IOD rule the model breaks, found by ``Segmentation/buildDataSet(pixelData:)``
 ///
 /// Reference: PS3.3 2026a A.51 (Segmentation IOD), C.8.20.2 (Segmentation Image Module)
-public enum SegmentationDataSetError: Error, CustomStringConvertible, Equatable {
+public enum SegmentationDataSetError: Error, Sendable, CustomStringConvertible, Equatable {
     /// Photometric Interpretation is not an Enumerated Value for the Segmentation Type
     /// (Table C.8.20-2)
     case photometricInterpretationNotAllowed(String, segmentationType: SegmentationType)
@@ -1704,7 +1933,7 @@ public enum SegmentationDataSetError: Error, CustomStringConvertible, Equatable 
 // MARK: - SegmentationBuilderError
 
 /// Errors that can occur during segmentation building
-public enum SegmentationBuilderError: Error, CustomStringConvertible {
+public enum SegmentationBuilderError: Error, Sendable, CustomStringConvertible {
     /// Invalid mask dimensions
     case invalidMaskDimensions(expected: Int, got: Int)
     

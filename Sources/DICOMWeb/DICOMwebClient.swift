@@ -702,7 +702,7 @@ public final class DICOMwebClient: @unchecked Sendable {
         transferSyntax: String?
     ) -> AsyncThrowingStream<Data, Error> {
         return AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
                     let headers = buildAcceptHeader(transferSyntax: transferSyntax)
                     let response = try await httpClient.get(url, headers: headers)
@@ -717,10 +717,13 @@ public final class DICOMwebClient: @unchecked Sendable {
                     }
                     
                     continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
     }
     
@@ -1220,7 +1223,7 @@ extension DICOMwebClient {
         options: StoreOptions = .default
     ) -> AsyncThrowingStream<StoreEvent, Error> {
         return AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
                     guard !instances.isEmpty else {
                         continuation.yield(.completed(STOWResponse()))
@@ -1255,6 +1258,8 @@ extension DICOMwebClient {
                             if let url = response.retrieveURL {
                                 lastRetrieveURL = url
                             }
+                        } catch is CancellationError {
+                            throw CancellationError()
                         } catch {
                             if !options.continueOnError {
                                 throw error
@@ -1286,10 +1291,13 @@ extension DICOMwebClient {
                     )
                     continuation.yield(.completed(finalResponse))
                     continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
     }
     

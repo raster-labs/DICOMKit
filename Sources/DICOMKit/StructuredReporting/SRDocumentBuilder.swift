@@ -105,6 +105,15 @@ public struct SRDocumentBuilder: Sendable {
     
     /// Preliminary Flag
     public private(set) var preliminaryFlag: PreliminaryFlag?
+
+    /// Verifying Observers (0040,A073)
+    public private(set) var verifyingObservers: [VerifyingObserver] = []
+
+    /// Current Requested Procedure Evidence Sequence (0040,A375)
+    public private(set) var evidenceReferences: [HierarchicalSOPReference] = []
+
+    /// Predecessor Documents Sequence (0040,A360)
+    public private(set) var predecessorDocuments: [HierarchicalSOPReference] = []
     
     // MARK: - Content Tree
     
@@ -158,6 +167,27 @@ public struct SRDocumentBuilder: Sendable {
     public func withSeriesInstanceUID(_ uid: String) -> SRDocumentBuilder {
         var copy = self
         copy.seriesInstanceUID = uid
+        return copy
+    }
+
+    /// Sets verifying observers (`(0040,A073)`).
+    public func withVerifyingObservers(_ observers: [VerifyingObserver]) -> SRDocumentBuilder {
+        var copy = self
+        copy.verifyingObservers = observers
+        return copy
+    }
+
+    /// Sets current requested procedure evidence references (`(0040,A375)`).
+    public func withEvidenceReferences(_ references: [HierarchicalSOPReference]) -> SRDocumentBuilder {
+        var copy = self
+        copy.evidenceReferences = references
+        return copy
+    }
+
+    /// Sets predecessor documents (`(0040,A360)`).
+    public func withPredecessorDocuments(_ predecessors: [HierarchicalSOPReference]) -> SRDocumentBuilder {
+        var copy = self
+        copy.predecessorDocuments = predecessors
         return copy
     }
     
@@ -839,13 +869,16 @@ public struct SRDocumentBuilder: Sendable {
             completionFlag: completionFlag,
             verificationFlag: verificationFlag,
             preliminaryFlag: preliminaryFlag,
+            verifyingObservers: verifyingObservers,
             documentTitle: documentTitle,
             rootContent: rootContent,
             patientBirthDate: patientBirthDate,
             patientSex: patientSex,
             referringPhysicianName: referringPhysicianName,
             studyDescription: studyDescription,
-            seriesDescription: seriesDescription
+            seriesDescription: seriesDescription,
+            evidenceReferences: evidenceReferences,
+            predecessorDocuments: predecessorDocuments
         )
     }
     

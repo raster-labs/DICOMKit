@@ -37,6 +37,11 @@ public struct MPPSConfiguration: Sendable, Hashable {
     /// User identity for authentication (optional)
     public let userIdentity: UserIdentity?
 
+#if canImport(Network)
+    /// Complete TLS transport policy, or `nil` for plain TCP
+    public let tlsConfiguration: TLSConfiguration?
+#endif
+
     /// Include the Scheduled Step Attributes Sequence (0040,0270) in N-SET.
     ///
     /// PS3.4 Table F.7.2-1 marks that sequence *Not allowed* in N-SET; strict SCPs
@@ -88,9 +93,39 @@ public struct MPPSConfiguration: Sendable, Hashable {
         self.implementationClassUID = implementationClassUID
         self.implementationVersionName = implementationVersionName
         self.userIdentity = userIdentity
+#if canImport(Network)
+        self.tlsConfiguration = nil
+#endif
         self.includeScheduledStepAttributesInNSet = includeScheduledStepAttributesInNSet
         self.specificCharacterSet = specificCharacterSet
     }
+
+#if canImport(Network)
+    /// Creates an MPPS configuration with an explicit TLS transport policy.
+    public init(
+        callingAETitle: AETitle,
+        calledAETitle: AETitle,
+        timeout: TimeInterval = 60,
+        maxPDUSize: UInt32 = defaultMaxPDUSize,
+        implementationClassUID: String = defaultImplementationClassUID,
+        implementationVersionName: String? = defaultImplementationVersionName,
+        tlsConfiguration: TLSConfiguration?,
+        userIdentity: UserIdentity? = nil,
+        includeScheduledStepAttributesInNSet: Bool = false,
+        specificCharacterSet: String? = nil
+    ) {
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
+        self.timeout = timeout
+        self.maxPDUSize = maxPDUSize
+        self.implementationClassUID = implementationClassUID
+        self.implementationVersionName = implementationVersionName
+        self.tlsConfiguration = tlsConfiguration
+        self.userIdentity = userIdentity
+        self.includeScheduledStepAttributesInNSet = includeScheduledStepAttributesInNSet
+        self.specificCharacterSet = specificCharacterSet
+    }
+#endif
 }
 
 /// The outcome of an MPPS N-CREATE or N-SET.
@@ -804,6 +839,40 @@ public enum DICOMMPPSService {
                          host: host, port: port, configuration: config)
         return result
     }
+
+    /// Creates an MPPS instance (N-CREATE) with full `MPPSConfiguration` (including TLS and User Identity).
+    public static func create(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: MPPSConfiguration,
+        procedureStep: MPPSProcedureStep
+    ) async throws -> MPPSOperationResult {
+        let result = try await performNCreate(
+            host: host,
+            port: port,
+            configuration: configuration,
+            procedureStep: procedureStep
+        )
+        cacheCreatedStep(procedureStep, effectiveUID: result.sopInstanceUID,
+                         host: host, port: port, configuration: configuration)
+        return result
+    }
+
+    /// Updates an MPPS instance (N-SET) with full `MPPSConfiguration` (including TLS and User Identity).
+    @discardableResult
+    public static func update(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: MPPSConfiguration,
+        procedureStep: MPPSProcedureStep
+    ) async throws -> MPPSOperationResult {
+        try await performNSet(
+            host: host,
+            port: port,
+            configuration: configuration,
+            procedureStep: procedureStep
+        )
+    }
     
     /// Updates an existing MPPS instance (N-SET)
     ///
@@ -1105,6 +1174,7 @@ public enum DICOMMPPSService {
             implementationClassUID: configuration.implementationClassUID,
             implementationVersionName: configuration.implementationVersionName,
             timeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
             userIdentity: configuration.userIdentity
         )
         
@@ -1142,7 +1212,8 @@ public enum DICOMMPPSService {
                 maxPDUSize: negotiated.maxPDUSize,
                 procedureStep: procedureStep,
                 transferSyntax: acceptedTransferSyntax,
-                specificCharacterSet: configuration.specificCharacterSet
+                specificCharacterSet: configuration.specificCharacterSet,
+                timeout: configuration.timeout
             )
             
             // Release association gracefully
@@ -1208,6 +1279,7 @@ public enum DICOMMPPSService {
             implementationClassUID: configuration.implementationClassUID,
             implementationVersionName: configuration.implementationVersionName,
             timeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
             userIdentity: configuration.userIdentity
         )
         
@@ -1254,7 +1326,8 @@ public enum DICOMMPPSService {
                     procedureStep: procedureStep,
                     includeScheduledStepAttributes: includeScheduledStepAttributes,
                     transferSyntax: acceptedTransferSyntax,
-                    specificCharacterSet: configuration.specificCharacterSet
+                    specificCharacterSet: configuration.specificCharacterSet,
+                    timeout: configuration.timeout
                 )
             } catch {
                 throw NSetSendFailure(underlying: error)
@@ -1278,7 +1351,8 @@ public enum DICOMMPPSService {
         maxPDUSize: UInt32,
         procedureStep: MPPSProcedureStep,
         transferSyntax: String,
-        specificCharacterSet: String? = nil
+        specificCharacterSet: String? = nil,
+        timeout: TimeInterval = 60
     ) async throws -> MPPSOperationResult {
         // Build the attribute list
         let attributeData = buildMPPSAttributes(
@@ -1306,9 +1380,13 @@ public enum DICOMMPPSService {
         // Receive the complete response: an N-CREATE-RSP may carry an Attribute
         // List data set in a following P-DATA-TF (PS3.7 10.1.5.1), so keep
         // receiving until the assembler yields a whole message.
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         while true {
-            let responsePDU = try await association.receive()
+            try Task.checkCancellation()
+            let responsePDU = try await association.receive(timeout: timeout)
             guard let message = try assembler.addPDVs(from: responsePDU) else { continue }
 
             guard message.command == .nCreateResponse else {
@@ -1343,7 +1421,8 @@ public enum DICOMMPPSService {
         procedureStep: MPPSProcedureStep,
         includeScheduledStepAttributes: Bool,
         transferSyntax: String,
-        specificCharacterSet: String? = nil
+        specificCharacterSet: String? = nil,
+        timeout: TimeInterval = 60
     ) async throws -> MPPSOperationResult {
         // Build the N-SET modification list (only update-allowed attributes)
         let modificationData = buildNSetAttributes(
@@ -1374,9 +1453,13 @@ public enum DICOMMPPSService {
         // Receive the complete response: an N-SET-RSP may carry an Attribute List
         // data set in a following P-DATA-TF (PS3.7 10.1.3.1), so keep receiving
         // until the assembler yields a whole message.
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         while true {
-            let responsePDU = try await association.receive()
+            try Task.checkCancellation()
+            let responsePDU = try await association.receive(timeout: timeout)
             guard let message = try assembler.addPDVs(from: responsePDU) else { continue }
 
             guard message.command == .nSetResponse else {

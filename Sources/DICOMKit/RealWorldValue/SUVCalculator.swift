@@ -274,12 +274,13 @@ public struct SUVCalculator: Sendable {
     /// Calculate SUV lean body mass (SUVlbm), Janmahasatian method,
     /// `g/ml{SUVlbm(Janma)}`.
     ///
-    /// PS3.16 CID 85 note: males `9.27E3 * weight / (6.68E3 + 216 * weight / (height^2))`,
-    /// females `9.27E3 * weight / (8.78E3 + 244 * weight / (height^2))`, weight in
-    /// kg and height in cm.
+    /// Janmahasatian et al. (Clin Pharmacokinet 2005;44:1051–1065) & DICOM PS3.16 CID 85 / CP-1850:
+    /// males `9.27E3 * weight / (6.68E3 + 216 * weight / (height_m^2))`,
+    /// females `9.27E3 * weight / (8.78E3 + 244 * weight / (height_m^2))`,
+    /// weight in kg and height in meters (so `weight / height_m^2` is BMI in `kg/m^2`).
     ///
     /// - Parameter activityConcentration: Activity concentration in Bq/ml
-    /// - Returns: SUVlbm, or nil if height or a male/female sex is not available
+    /// - Returns: SUVlbm, or nil if height, weight, or a male/female sex is not available
     public func suvLeanBodyMassJanmahasatian(activityConcentration: Double) -> Double? {
         guard let height = patientHeight, let sex = patientSex,
               let lbm = Self.leanBodyMassJanmahasatian(weight: patientWeight, height: height, sex: sex) else {
@@ -345,14 +346,15 @@ public struct SUVCalculator: Sendable {
         }
     }
 
-    /// Lean body mass, Janmahasatian method, in kg (CID 85 note), height in cm.
+    /// Lean body mass, Janmahasatian method, in kg (PS3.16 CID 85 / CP-1850), height in meters.
     static func leanBodyMassJanmahasatian(weight: Double, height: Double, sex: PatientSex) -> Double? {
-        let heightCm = height * 100.0
+        guard weight > 0, height > 0 else { return nil }
+        let bmi = weight / (height * height)
         switch sex {
         case .male:
-            return 9.27e3 * weight / (6.68e3 + 216.0 * weight / (heightCm * heightCm))
+            return 9.27e3 * weight / (6.68e3 + 216.0 * bmi)
         case .female:
-            return 9.27e3 * weight / (8.78e3 + 244.0 * weight / (heightCm * heightCm))
+            return 9.27e3 * weight / (8.78e3 + 244.0 * bmi)
         case .other:
             return nil
         }

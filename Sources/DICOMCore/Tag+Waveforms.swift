@@ -218,6 +218,10 @@ extension Tag {
     /// VR: US, VM: 1
     public static let annotationGroupNumber = Tag(group: 0x0040, element: 0xA180)
 
+    /// Referenced Waveform Channels (0040,A0B0)
+    /// VR: US, VM: 2-2n
+    public static let referencedWaveformChannels = Tag(group: 0x0040, element: 0xA0B0)
+
     /// Temporal Range Type (0040,A130)
     /// VR: CS, VM: 1
     public static let temporalRangeType = Tag(group: 0x0040, element: 0xA130)

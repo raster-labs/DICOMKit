@@ -29,6 +29,11 @@ public struct ModalityWorklistConfiguration: Sendable, Hashable {
     /// User identity for authentication (optional)
     public let userIdentity: UserIdentity?
 
+#if canImport(Network)
+    /// Complete TLS transport policy, or `nil` for plain TCP
+    public let tlsConfiguration: TLSConfiguration?
+#endif
+
     /// Forces the Specific Character Set (0008,0005) of the C-FIND Identifier.
     ///
     /// When nil (the default) the narrowest repertoire that represents every text
@@ -70,8 +75,36 @@ public struct ModalityWorklistConfiguration: Sendable, Hashable {
         self.implementationClassUID = implementationClassUID
         self.implementationVersionName = implementationVersionName
         self.userIdentity = userIdentity
+#if canImport(Network)
+        self.tlsConfiguration = nil
+#endif
         self.specificCharacterSet = specificCharacterSet
     }
+
+#if canImport(Network)
+    /// Creates a worklist configuration with an explicit TLS transport policy.
+    public init(
+        callingAETitle: AETitle,
+        calledAETitle: AETitle,
+        timeout: TimeInterval = 60,
+        maxPDUSize: UInt32 = defaultMaxPDUSize,
+        implementationClassUID: String = defaultImplementationClassUID,
+        implementationVersionName: String? = defaultImplementationVersionName,
+        tlsConfiguration: TLSConfiguration?,
+        userIdentity: UserIdentity? = nil,
+        specificCharacterSet: String? = nil
+    ) {
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
+        self.timeout = timeout
+        self.maxPDUSize = maxPDUSize
+        self.implementationClassUID = implementationClassUID
+        self.implementationVersionName = implementationVersionName
+        self.tlsConfiguration = tlsConfiguration
+        self.userIdentity = userIdentity
+        self.specificCharacterSet = specificCharacterSet
+    }
+#endif
 }
 
 /// Modality Worklist query keys
@@ -858,6 +891,31 @@ public enum DICOMModalityWorklistService {
             queryKeys: queryKeys
         )
     }
+
+    /// Queries a Modality Worklist SCP using a full `ModalityWorklistConfiguration` (including TLS and User Identity).
+    ///
+    /// - Parameters:
+    ///   - maxResults: Optional streaming cap on pending worklist items. When exceeded, sends a best-effort
+    ///     `C-CANCEL-RQ` and throws `DICOMNetworkError.limitExceeded` without accumulating unbounded RAM.
+    ///   - maxTotalBytes: Optional streaming cap on cumulative received C-FIND identifier payload bytes.
+    public static func find(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: ModalityWorklistConfiguration,
+        matching: WorklistQueryKeys? = nil,
+        maxResults: Int? = nil,
+        maxTotalBytes: Int? = nil
+    ) async throws -> [WorklistItem] {
+        let queryKeys = matching ?? WorklistQueryKeys.default()
+        return try await performFind(
+            host: host,
+            port: port,
+            configuration: configuration,
+            queryKeys: queryKeys,
+            maxResults: maxResults,
+            maxTotalBytes: maxTotalBytes
+        )
+    }
     
     // MARK: - Private Implementation
     
@@ -866,7 +924,9 @@ public enum DICOMModalityWorklistService {
         host: String,
         port: UInt16,
         configuration: ModalityWorklistConfiguration,
-        queryKeys: WorklistQueryKeys
+        queryKeys: WorklistQueryKeys,
+        maxResults: Int? = nil,
+        maxTotalBytes: Int? = nil
     ) async throws -> [WorklistItem] {
         // Reject a malformed Scheduled Station AE Title before opening a connection.
         if let station = queryKeys.allSPSKeys[Tag(group: 0x0040, element: 0x0001)] {
@@ -883,6 +943,7 @@ public enum DICOMModalityWorklistService {
             implementationClassUID: configuration.implementationClassUID,
             implementationVersionName: configuration.implementationVersionName,
             timeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
             userIdentity: configuration.userIdentity
         )
         
@@ -920,7 +981,10 @@ public enum DICOMModalityWorklistService {
                 maxPDUSize: negotiated.maxPDUSize,
                 queryKeys: queryKeys,
                 transferSyntax: acceptedTransferSyntax,
-                specificCharacterSet: configuration.specificCharacterSet
+                specificCharacterSet: configuration.specificCharacterSet,
+                timeout: configuration.timeout,
+                maxResults: maxResults,
+                maxTotalBytes: maxTotalBytes
             )
             
             // Release association gracefully
@@ -942,7 +1006,10 @@ public enum DICOMModalityWorklistService {
         maxPDUSize: UInt32,
         queryKeys: WorklistQueryKeys,
         transferSyntax: String,
-        specificCharacterSet: String? = nil
+        specificCharacterSet: String? = nil,
+        timeout: TimeInterval = 60,
+        maxResults: Int? = nil,
+        maxTotalBytes: Int? = nil
     ) async throws -> [WorklistItem] {
         // Build the query identifier data set
         let identifierData = buildQueryIdentifier(
@@ -973,44 +1040,75 @@ public enum DICOMModalityWorklistService {
         
         // Receive responses
         var results: [WorklistItem] = []
-        let assembler = MessageAssembler()
+        var cumulativeBytes = 0
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
-        while true {
-            let responsePDU = try await association.receive()
-            
-            if let message = try assembler.addPDVs(from: responsePDU) {
-                guard let findResponse = message.asCFindResponse() else {
-                    throw DICOMNetworkError.decodingFailed(
-                        "Expected C-FIND-RSP, got \(message.command?.description ?? "unknown")"
-                    )
-                }
+        do {
+            while true {
+                try Task.checkCancellation()
+                let responsePDU = try await association.receive(timeout: timeout)
                 
-                // Check the status
-                let status = findResponse.status
-                
-                if status.isPending {
-                    // Pending - parse the data set and add to results
-                    if let dataSetData = message.dataSet {
-                        let parsed = parseQueryResponse(data: dataSetData, transferSyntax: transferSyntax)
-                        results.append(WorklistItem(attributes: parsed.attributes, sequences: parsed.sequences))
+                for message in try assembler.addAllPDVs(from: responsePDU) {
+                    guard let findResponse = message.asCFindResponse() else {
+                        throw DICOMNetworkError.decodingFailed(
+                            "Expected C-FIND-RSP, got \(message.command?.description ?? "unknown")"
+                        )
                     }
-                } else if status.isSuccess {
-                    // Success - query complete
-                    break
-                } else if status.isCancel {
-                    // Cancelled - return what we have
-                    break
-                } else if status.isFailure {
-                    // Failure
-                    throw DICOMNetworkError.queryFailed(status)
-                } else {
-                    // Unknown status - treat as completion
-                    break
+                    
+                    // Check the status
+                    let status = findResponse.status
+                    
+                    if status.isPending {
+                        // Pending - enforce streaming limits BEFORE parsing/buffering to prevent OOM
+                        if let dataSetData = message.dataSet {
+                            if let capBytes = maxTotalBytes, capBytes > 0 {
+                                if dataSetData.count > capBytes - cumulativeBytes {
+                                    await association.sendCancelBestEffort(
+                                        messageIDBeingCancelled: 1,
+                                        presentationContextID: presentationContextID,
+                                        maxPDUSize: maxPDUSize
+                                    )
+                                    throw DICOMNetworkError.limitExceeded("Modality Worklist C-FIND exceeded \(capBytes)-byte total limit")
+                                }
+                                cumulativeBytes += dataSetData.count
+                            }
+                            if let capResults = maxResults, capResults >= 0, results.count >= capResults {
+                                await association.sendCancelBestEffort(
+                                    messageIDBeingCancelled: 1,
+                                    presentationContextID: presentationContextID,
+                                    maxPDUSize: maxPDUSize
+                                )
+                                throw DICOMNetworkError.limitExceeded("Modality Worklist C-FIND exceeded maximum result count (\(capResults))")
+                            }
+                            let parsed = parseQueryResponse(data: dataSetData, transferSyntax: transferSyntax)
+                            results.append(WorklistItem(attributes: parsed.attributes, sequences: parsed.sequences))
+                        }
+                    } else if status.isSuccess {
+                        // Success - query complete
+                        return results
+                    } else if status.isCancel {
+                        // Cancelled - return what we have
+                        return results
+                    } else if status.isFailure {
+                        // Failure
+                        throw DICOMNetworkError.queryFailed(status)
+                    } else {
+                        // Unknown status - treat as completion
+                        return results
+                    }
                 }
             }
+        } catch is CancellationError {
+            await association.sendCancelBestEffort(
+                messageIDBeingCancelled: 1,
+                presentationContextID: presentationContextID,
+                maxPDUSize: maxPDUSize
+            )
+            throw CancellationError()
         }
-        
-        return results
     }
     
     /// Builds the query identifier data set.

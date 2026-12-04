@@ -881,6 +881,8 @@ let package = Package(
                 "Video/VideoStandard2026dConformanceTests.swift",
                 // dicom-video option conformance and CID 3000 option lifted into DICOMKit (D269, 2026-10-06).
                 "Video/VideoOptionConformanceTests.swift",
+                // v3.3.0 additions: Waveform PR, multi-slice SEG, TagPath, ConfidentialityEngine, EOT/Streaming, CP-246, SUV.
+                "DICOMKitV330Tests.swift",
             ]
         ),
         .testTarget(

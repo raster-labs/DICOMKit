@@ -27,13 +27,78 @@ import DICOMCore
 ///
 /// It is a value type driven by ``ConfidentialityProfile/Options``; the caller owns the
 /// UID map so it can be shared across a study for cross-file consistency.
-public struct ConfidentialityEngine {
+/// Structured assessment of whether an object's pixels or overlays may contain burned-in PHI.
+public struct BurnedInPHIRiskAssessment: Sendable, Equatable {
+    public enum Level: String, Sendable, Equatable, Comparable, CaseIterable {
+        case low
+        case moderate
+        case high
+        case confirmed
+
+        private var rank: Int {
+            switch self {
+            case .low: return 0
+            case .moderate: return 1
+            case .high: return 2
+            case .confirmed: return 3
+            }
+        }
+
+        public static func < (lhs: Level, rhs: Level) -> Bool {
+            lhs.rank < rhs.rank
+        }
+    }
+
+    public let level: Level
+    public let reasons: [String]
+    public let modality: String?
+    public let burnedInAnnotation: String?
+    public let recognizableVisualFeatures: String?
+    public let overlayGroups: [String]
+    public let hasEmbeddedOverlayPlanes: Bool
+    public let hasIconImageSequence: Bool
+    public let hasDeclaredUltrasoundRegions: Bool
+    public let matchedDeviceTemplateNote: String?
+
+    public var requiresVisualReview: Bool { level >= .moderate }
+    public var requiresRedaction: Bool { level >= .high }
+
+    public init(
+        level: Level,
+        reasons: [String],
+        modality: String? = nil,
+        burnedInAnnotation: String? = nil,
+        recognizableVisualFeatures: String? = nil,
+        overlayGroups: [String] = [],
+        hasEmbeddedOverlayPlanes: Bool = false,
+        hasIconImageSequence: Bool = false,
+        hasDeclaredUltrasoundRegions: Bool = false,
+        matchedDeviceTemplateNote: String? = nil
+    ) {
+        self.level = level
+        self.reasons = reasons
+        self.modality = modality
+        self.burnedInAnnotation = burnedInAnnotation
+        self.recognizableVisualFeatures = recognizableVisualFeatures
+        self.overlayGroups = overlayGroups
+        self.hasEmbeddedOverlayPlanes = hasEmbeddedOverlayPlanes
+        self.hasIconImageSequence = hasIconImageSequence
+        self.hasDeclaredUltrasoundRegions = hasDeclaredUltrasoundRegions
+        self.matchedDeviceTemplateNote = matchedDeviceTemplateNote
+    }
+}
+
+public struct ConfidentialityEngine: Sendable {
+
+    public typealias UIDGeneratorClosure = @Sendable (_ originalUID: String) -> String
 
     public let options: ConfidentialityProfile.Options
 
     /// Shared input-UID → output-UID map. Injected so multiple files in one study
     /// regenerate the same UIDs identically. Defaults to a fresh empty map.
     public var uidMap: [String: String]
+    /// Optional deterministic UID generator invoked on UID map misses (e.g. salted SHA-256).
+    public let uidGenerator: UIDGeneratorClosure?
     public struct Change: Sendable {
         public let tag: Tag
         public let action: ConfidentialityProfile.Action
@@ -61,9 +126,11 @@ public struct ConfidentialityEngine {
     private var privateDeclarations: [String: PrivateBlockDeclaration] = [:]
 
     public init(options: ConfidentialityProfile.Options = .basic,
-                uidMap: [String: String] = [:]) {
+                uidMap: [String: String] = [:],
+                uidGenerator: UIDGeneratorClosure? = nil) {
         self.options = options
         self.uidMap = uidMap
+        self.uidGenerator = uidGenerator
     }
 
     /// One de-identification pass. Returns the scrubbed dataset and the list of tags
@@ -100,8 +167,156 @@ public struct ConfidentialityEngine {
         identifyingValues = DescriptorCleaner(values: removedValues(in: dataSet))
         var changed: [Tag] = []
         var result = apply(to: dataSet, changed: &changed, isRoot: true)
+        if let nameOverride = options.patientNameReplacement {
+            result.setString(nameOverride, for: .patientName, vr: .PN)
+            if !changed.contains(.patientName) { changed.append(.patientName) }
+            changes.append(Change(tag: .patientName, action: .replaceDummy))
+        }
+        if let idOverride = options.patientIDReplacement {
+            result.setString(idOverride, for: .patientID, vr: .LO)
+            if !changed.contains(.patientID) { changed.append(.patientID) }
+            changes.append(Change(tag: .patientID, action: .replaceDummy))
+        }
+        result.setUTF8SpecificCharacterSetIfNeeded()
         recordMethod(in: &result, pixelsMayCarryPHI: !residual.isEmpty)
         return (result, changed, residual)
+    }
+
+    private static let highRiskBurnedInModalities: Set<String> = [
+        "US", "SC", "XC", "ES", "GM", "SM", "OP", "OPT", "OT"
+    ]
+
+    private static let moderateRiskBurnedInModalities: Set<String> = [
+        "CR", "DX", "XA", "RF", "MG", "PX", "IO", "RG", "NM"
+    ]
+
+    /// Evaluates structured burned-in pixel PHI risk for a single dataset by inspecting
+    /// `(0028,0301)` Burned In Annotation, `(0028,0302)` Recognizable Visual Features,
+    /// `(60xx,3000)/(60xx,0010)` overlays, `(0088,0200)` Icon Image Sequence, modality,
+    /// `ImageType`, `ConversionType`, ultrasound regions, and device redaction templates.
+    public static func assessBurnedInPHIRisk(in dataSet: DataSet) -> BurnedInPHIRiskAssessment {
+        let modality = dataSet.string(for: .modality)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let burned = dataSet.string(for: .burnedInAnnotation)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let recognizable = dataSet.string(for: Tag(group: 0x0028, element: 0x0302))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let overlays = overlayGroups(in: dataSet)
+        let embeddedOverlayGroups: [String] = stride(from: UInt16(0x6000), through: UInt16(0x601E), by: 2).compactMap { group in
+            let hasRows = dataSet[Tag(group: group, element: 0x0010)] != nil
+            let hasData = dataSet[Tag(group: group, element: 0x3000)] != nil
+            return (hasRows && !hasData) ? String(format: "%04X", group) : nil
+        }
+        let hasEmbeddedOverlays = !embeddedOverlayGroups.isEmpty
+        let hasIcon = dataSet[Tag(group: 0x0088, element: 0x0200)] != nil
+        let declaredRegions = PixelRedactionPlan.declaredRegions(for: dataSet)
+        let hasUSRegions = !declaredRegions.isEmpty
+        let deviceNote = DeviceRedactionTemplates.matchNote(for: dataSet)
+        let imageType = (dataSet.string(for: .imageType) ?? "").uppercased()
+        let sopClassUID = (dataSet.string(for: .sopClassUID) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasConversionType = !(dataSet.string(for: Tag(group: 0x0008, element: 0x0064)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        var level: BurnedInPHIRiskAssessment.Level = .low
+        var reasons: [String] = []
+        func bump(_ candidate: BurnedInPHIRiskAssessment.Level, _ reason: String) {
+            if candidate > level { level = candidate }
+            reasons.append(reason)
+        }
+
+        if burned == "YES" {
+            bump(.confirmed, "Burned In Annotation (0028,0301) is YES.")
+        }
+        if recognizable == "YES" {
+            bump(.confirmed, "Recognizable Visual Features (0028,0302) is YES.")
+        }
+        if !overlays.isEmpty {
+            bump(.high, "Overlay Data (60xx,3000) present in groups: \(overlays.joined(separator: ", ")).")
+        }
+        if hasEmbeddedOverlays {
+            bump(.high, "Embedded pixel overlay planes (60xx,0010) present in groups: \(embeddedOverlayGroups.joined(separator: ", ")).")
+        }
+        if burned != "NO" {
+            if let mod = modality, highRiskBurnedInModalities.contains(mod) {
+                bump(.high, "Modality \(mod) frequently carries burned-in text and (0028,0301) is not NO.")
+            }
+            if sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.7") {
+                bump(.high, "Secondary Capture SOP Class (\(sopClassUID)) frequently carries burned-in text and (0028,0301) is not NO.")
+            }
+            if imageType.contains("SCREEN SAVE") || imageType.contains("SECONDARY") {
+                bump(.high, "Secondary Capture / Screen Save ImageType without (0028,0301) = NO.")
+            }
+            if let note = deviceNote {
+                bump(.high, "Matched device redaction template: \(note).")
+            }
+            if hasUSRegions {
+                bump(.high, "Ultrasound regions declared (\(declaredRegions.count)) without (0028,0301) = NO.")
+            }
+            if let mod = modality, moderateRiskBurnedInModalities.contains(mod) {
+                bump(.moderate, "Projection/derived modality \(mod) without explicit (0028,0301) = NO.")
+            } else if imageType.contains("DERIVED") || hasConversionType {
+                bump(.moderate, "Derived or converted image without explicit (0028,0301) = NO.")
+            }
+        }
+        if hasIcon {
+            bump(.moderate, "Icon Image Sequence (0088,0200) is present.")
+        }
+
+        return BurnedInPHIRiskAssessment(
+            level: level,
+            reasons: reasons,
+            modality: modality,
+            burnedInAnnotation: burned,
+            recognizableVisualFeatures: recognizable,
+            overlayGroups: overlays,
+            hasEmbeddedOverlayPlanes: hasEmbeddedOverlays,
+            hasIconImageSequence: hasIcon,
+            hasDeclaredUltrasoundRegions: hasUSRegions,
+            matchedDeviceTemplateNote: deviceNote
+        )
+    }
+
+    /// Aggregates burned-in pixel PHI risk across a collection of DICOM file URLs.
+    public static func assessBurnedInPHIRisk(files: [URL]) -> BurnedInPHIRiskAssessment {
+        var worstLevel: BurnedInPHIRiskAssessment.Level = .low
+        var reasons: [String] = []
+        var overlays = Set<String>()
+        var anyEmbedded = false
+        var anyIcon = false
+        var anyUS = false
+        var firstModality: String?
+        var worstBurned: String?
+        var worstRecognizable: String?
+        var firstDeviceNote: String?
+
+        let metaOptions = ParsingOptions(mode: .metadataOnly, useMemoryMapping: true)
+        for url in files {
+            guard let file = try? DICOMFile.read(from: url, force: true, options: metaOptions) else { continue }
+            let assessment = assessBurnedInPHIRisk(in: file.dataSet)
+            if assessment.level > worstLevel { worstLevel = assessment.level }
+            for r in assessment.reasons where !reasons.contains(r) { reasons.append(r) }
+            overlays.formUnion(assessment.overlayGroups)
+            anyEmbedded = anyEmbedded || assessment.hasEmbeddedOverlayPlanes
+            anyIcon = anyIcon || assessment.hasIconImageSequence
+            anyUS = anyUS || assessment.hasDeclaredUltrasoundRegions
+            if firstModality == nil { firstModality = assessment.modality }
+            if assessment.burnedInAnnotation == "YES" || worstBurned == nil { worstBurned = assessment.burnedInAnnotation }
+            if assessment.recognizableVisualFeatures == "YES" || worstRecognizable == nil { worstRecognizable = assessment.recognizableVisualFeatures }
+            if firstDeviceNote == nil { firstDeviceNote = assessment.matchedDeviceTemplateNote }
+        }
+        return BurnedInPHIRiskAssessment(
+            level: worstLevel,
+            reasons: reasons,
+            modality: firstModality,
+            burnedInAnnotation: worstBurned,
+            recognizableVisualFeatures: worstRecognizable,
+            overlayGroups: overlays.sorted(),
+            hasEmbeddedOverlayPlanes: anyEmbedded,
+            hasIconImageSequence: anyIcon,
+            hasDeclaredUltrasoundRegions: anyUS,
+            matchedDeviceTemplateNote: firstDeviceNote
+        )
     }
 
     public static func overlayGroups(in dataSet: DataSet) -> [String] {
@@ -612,7 +827,7 @@ public struct ConfidentialityEngine {
 
     /// A private block's declaration in Private Data Element Characteristics Sequence
     /// (0008,0300) (PS3.3 2026a Table C.12-1).
-    struct PrivateBlockDeclaration {
+    struct PrivateBlockDeclaration: Sendable {
         /// Block Identifying Information Status (0008,0303): SAFE, UNSAFE or MIXED.
         var status: String
         /// Nonidentifying Private Elements (0008,0304): elements (00-FF) within the block.
@@ -778,7 +993,7 @@ public struct ConfidentialityEngine {
 
     private mutating func mappedUID(_ uid: String) -> String {
         if let existing = uidMap[uid] { return existing }
-        let generated = UIDGenerator.generateUID().value
+        let generated = uidGenerator?(uid) ?? UIDGenerator.generateUID().value
         uidMap[uid] = generated
         return generated
     }
@@ -910,7 +1125,7 @@ public struct ConfidentialityEngine {
 ///    not elsewhere in the data set;
 /// 3. the remaining text has its runs of spaces collapsed and is trimmed.
 /// Values shorter than two characters are not used (they would remove ordinary letters).
-struct DescriptorCleaner {
+struct DescriptorCleaner: @unchecked Sendable {
     private let patterns: [NSRegularExpression]
 
     init(values: [(String, VR)]) {

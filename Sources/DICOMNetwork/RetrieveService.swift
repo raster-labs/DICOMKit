@@ -115,6 +115,9 @@ public struct RetrieveResult: Sendable, Hashable {
     /// Failed SOP Instance UID List (0008,0058) from the final response
     /// Identifier, empty when the SCP sent none.
     public let failedSOPInstanceUIDs: [String]
+
+    /// Optional Error Comment (0000,0902) returned by the SCP in the final DIMSE response.
+    public let errorComment: String?
     
     /// Whether the retrieve was fully successful: final status 0x0000 (Success)
     /// and no failed sub-operations (PS3.4 C.4.2.1.4.2 / C.4.3.1.4.2).
@@ -159,10 +162,16 @@ public struct RetrieveResult: Sendable, Hashable {
     ///   - status: The final DIMSE status
     ///   - progress: The final progress information
     ///   - failedSOPInstanceUIDs: Failed SOP Instance UID List (0008,0058)
-    public init(status: DIMSEStatus, progress: RetrieveProgress, failedSOPInstanceUIDs: [String] = []) {
+    public init(
+        status: DIMSEStatus,
+        progress: RetrieveProgress,
+        failedSOPInstanceUIDs: [String] = [],
+        errorComment: String? = nil
+    ) {
         self.status = status
         self.progress = progress
         self.failedSOPInstanceUIDs = failedSOPInstanceUIDs
+        self.errorComment = errorComment
     }
 }
 
@@ -894,6 +903,8 @@ public enum DICOMRetrieveService {
         configuration: RetrieveConfiguration,
         keys: RetrieveKeys,
         moveDestination: String,
+        messageID: UInt16 = 1,
+        idleTimeout: TimeInterval? = nil,
         onProgress: (@Sendable (RetrieveProgress) -> Void)? = nil
     ) async throws -> RetrieveResult {
         try await performMove(
@@ -902,8 +913,322 @@ public enum DICOMRetrieveService {
             configuration: configuration,
             keys: keys,
             moveDestination: moveDestination,
-            onProgress: onProgress
+            messageID: messageID,
+            idleTimeout: idleTimeout,
+            onProgress: onProgress,
+            onProgressAsync: nil
         )
+    }
+
+    /// Performs C-MOVE with an async throwing progress callback, custom `messageID`, and per-PDU `idleTimeout`.
+    public static func moveAsync(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: RetrieveConfiguration,
+        keys: RetrieveKeys,
+        moveDestination: String,
+        messageID: UInt16 = 1,
+        idleTimeout: TimeInterval? = nil,
+        onProgress: (@Sendable (RetrieveProgress) async throws -> Void)? = nil
+    ) async throws -> RetrieveResult {
+        try await performMove(
+            host: host,
+            port: port,
+            configuration: configuration,
+            keys: keys,
+            moveDestination: moveDestination,
+            messageID: messageID,
+            idleTimeout: idleTimeout,
+            onProgress: nil,
+            onProgressAsync: onProgress
+        )
+    }
+
+    /// Received instance delivered via a C-STORE sub-operation during synchronous-acknowledgement C-GET.
+    public struct CGetReceivedInstance: Sendable {
+        public let sopClassUID: String
+        public let sopInstanceUID: String
+        public let transferSyntaxUID: String
+        public let dataSetData: Data
+        public let moveOriginatorAETitle: String?
+        public let moveOriginatorMessageID: UInt16?
+    }
+
+    /// Performs a synchronous-acknowledgement C-GET retrieval on a single association.
+    ///
+    /// Unlike the `AsyncStream`-based ``get(host:port:configuration:keys:storageSopClasses:preferredTransferSyntaxUID:)``
+    /// overload (which acknowledges every `C-STORE-RQ` with `.success` before yielding), this API invokes
+    /// `onInstance` **before** replying with `C-STORE-RSP` using the returned ``DIMSEStatus``, enforcing
+    /// backpressure, custom per-transfer-syntax presentation contexts, a cumulative byte ceiling, and an
+    /// association-level idle watchdog without per-PDU task allocations.
+    public static func getStreaming(
+        host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: RetrieveConfiguration,
+        keys: RetrieveKeys,
+        messageID: UInt16 = 1,
+        proposedPresentationContexts: [PresentationContext]? = nil,
+        roleSelections: [SCPSCURoleSelection]? = nil,
+        idleTimeout: TimeInterval? = nil,
+        maxDataSetBytes: Int = 512 * 1024 * 1024,
+        maxTotalBytes: Int = 4 * 1024 * 1024 * 1024,
+        maxInstances: Int = 10_000,
+        onProgress: (@Sendable (RetrieveProgress) async throws -> Void)? = nil,
+        onInstance: @escaping @Sendable (CGetReceivedInstance) async throws -> DIMSEStatus
+    ) async throws -> RetrieveResult {
+        try validateRetrieveKeys(
+            keys,
+            informationModel: configuration.informationModel,
+            relationalRetrieval: configuration.extendedNegotiation?.relationalRetrieval == true
+        )
+
+        let associationConfig = AssociationConfiguration(
+            callingAETitle: configuration.callingAETitle,
+            calledAETitle: configuration.calledAETitle,
+            host: host,
+            port: port,
+            maxPDUSize: configuration.maxPDUSize,
+            implementationClassUID: configuration.implementationClassUID,
+            implementationVersionName: configuration.implementationVersionName,
+            timeout: configuration.timeout,
+            artimTimeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
+            userIdentity: configuration.userIdentity,
+            maxCommandBytes: 64 * 1024,
+            maxDataSetBytes: maxDataSetBytes
+        )
+        let association = Association(configuration: associationConfig)
+        let getSOPClassUID = configuration.informationModel.getSOPClassUID
+
+        let proposals: [PresentationContext]
+        let roles: [SCPSCURoleSelection]
+        if let customProposals = proposedPresentationContexts {
+            proposals = customProposals
+            roles = roleSelections ?? []
+        } else {
+            var built: [PresentationContext] = [
+                try PresentationContext(
+                    id: 1,
+                    abstractSyntax: getSOPClassUID,
+                    transferSyntaxes: [explicitVRLittleEndianTransferSyntaxUID, implicitVRLittleEndianTransferSyntaxUID]
+                )
+            ]
+            var nextID = 3
+            var builtRoles: [SCPSCURoleSelection] = []
+            for sopUID in commonStorageSOPClassUIDs {
+                guard nextID <= 255 else { break }
+                built.append(try PresentationContext(
+                    id: UInt8(nextID),
+                    abstractSyntax: sopUID,
+                    transferSyntaxes: retrieveStorageTransferSyntaxUIDs
+                ))
+                builtRoles.append(.both(sopUID))
+                nextID += 2
+            }
+            proposals = built
+            roles = builtRoles
+        }
+
+        do {
+            let negotiated = try await association.request(
+                presentationContexts: proposals,
+                roleSelections: roles,
+                extendedNegotiations: configuration.extendedNegotiation.map { [$0.subItem(for: getSOPClassUID)] } ?? []
+            )
+            let getContextID = proposals.first(where: { $0.abstractSyntax == getSOPClassUID })?.id ?? 1
+            guard negotiated.isContextAccepted(getContextID),
+                  let querySyntax = negotiated.acceptedTransferSyntax(forContextID: getContextID) else {
+                try await association.abort()
+                throw DICOMNetworkError.sopClassNotSupported(getSOPClassUID)
+            }
+            try await requireRelationalRetrievalIfNeeded(
+                keys: keys, configuration: configuration, negotiated: negotiated,
+                sopClassUID: getSOPClassUID, association: association
+            )
+
+            let accepted = negotiated.acceptPDU
+            let scpAnsweredRoles = !accepted.roleSelections.isEmpty
+            var storageContexts: [UInt8: (sop: String, syntax: String)] = [:]
+            for ctx in accepted.presentationContexts where ctx.isAccepted && ctx.id != getContextID {
+                guard let proposed = proposals.first(where: { $0.id == ctx.id }),
+                      let syntax = ctx.transferSyntax else { continue }
+                let roleEntry = accepted.roleSelections.first(where: { $0.sopClassUID == proposed.abstractSyntax })
+                let scpRoleGranted = scpAnsweredRoles ? (roleEntry?.scpRole == true) : true
+                if scpRoleGranted {
+                    storageContexts[ctx.id] = (proposed.abstractSyntax, syntax)
+                }
+            }
+            guard !storageContexts.isEmpty else {
+                try await association.abort()
+                throw DICOMNetworkError.noPresentationContextAccepted
+            }
+
+            let maxPDU = negotiated.maxPDUSize == 0 ? configuration.maxPDUSize : min(configuration.maxPDUSize, negotiated.maxPDUSize)
+            let identifierData = buildRetrieveIdentifier(keys: keys, transferSyntax: querySyntax)
+            let request = CGetRequest(
+                messageID: messageID,
+                affectedSOPClassUID: getSOPClassUID,
+                priority: configuration.priority,
+                presentationContextID: getContextID
+            )
+            let fragmenter = MessageFragmenter(maxPDUSize: maxPDU)
+            for pdu in fragmenter.fragmentMessage(commandSet: request.commandSet, dataSet: identifierData, presentationContextID: getContextID) {
+                for pdv in pdu.presentationDataValues {
+                    try Task.checkCancellation()
+                    try await association.send(pdv: pdv)
+                }
+            }
+
+            let assembler = MessageAssembler(maxCommandBytes: 64 * 1024, maxDataSetBytes: maxDataSetBytes)
+            let effectiveIdle = idleTimeout ?? max(configuration.timeout * 4, 90)
+
+            final class IdleWatchdogState: @unchecked Sendable {
+                private let lock = NSLock()
+                private var lastActivity = ContinuousClock.now
+                private var expiredFlag = false
+                private var disarmed = false
+                func touch() { lock.withLock { lastActivity = ContinuousClock.now } }
+                func disarm() { lock.withLock { disarmed = true } }
+                func checkAndExpire(limit: Double) -> Bool {
+                    lock.withLock {
+                        guard !disarmed, !expiredFlag else { return false }
+                        let delta = lastActivity.duration(to: ContinuousClock.now).components
+                        let elapsed = Double(delta.seconds) + Double(delta.attoseconds) / 1e18
+                        if elapsed >= limit {
+                            expiredFlag = true
+                            return true
+                        }
+                        return false
+                    }
+                }
+                var isExpired: Bool { lock.withLock { expiredFlag } }
+            }
+
+            let idleState = IdleWatchdogState()
+            let watchdogTask: Task<Void, Never>? = (effectiveIdle.isFinite && effectiveIdle > 0)
+                ? Task(priority: .utility) {
+                    let tick = max(0.5, min(2.0, effectiveIdle / 4.0))
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(tick))
+                        guard !Task.isCancelled else { break }
+                        if idleState.checkAndExpire(limit: effectiveIdle) {
+                            try? await association.abort()
+                            break
+                        }
+                    }
+                }
+                : nil
+            defer {
+                idleState.disarm()
+                watchdogTask?.cancel()
+            }
+
+            var receivedInstances = 0
+            var receivedBytes = 0
+            var finalResult: RetrieveResult? = nil
+
+            do {
+                while finalResult == nil {
+                    try Task.checkCancellation()
+                    let pdu: DataTransferPDU
+                    do {
+                        pdu = try await association.receive()
+                    } catch {
+                        if idleState.isExpired { throw DICOMNetworkError.timeout }
+                        throw error
+                    }
+                    idleState.touch()
+
+                    let messages = try assembler.addAllPDVs(from: pdu)
+                    for (index, message) in messages.enumerated() {
+                        switch message.command {
+                        case .cStoreRequest:
+                            guard let storeRequest = message.asCStoreRequest(),
+                                  let ctx = storageContexts[message.presentationContextID],
+                                  let dataSetData = message.dataSet else {
+                                throw DICOMNetworkError.decodingFailed("Invalid C-STORE-RQ during C-GET")
+                            }
+                            guard receivedInstances < maxInstances,
+                                  dataSetData.count <= maxTotalBytes - receivedBytes else {
+                                throw DICOMNetworkError.limitExceeded("C-GET exceeded maximum instance or byte limit")
+                            }
+                            receivedInstances += 1
+                            receivedBytes += dataSetData.count
+
+                            let instance = CGetReceivedInstance(
+                                sopClassUID: ctx.sop,
+                                sopInstanceUID: storeRequest.affectedSOPInstanceUID,
+                                transferSyntaxUID: ctx.syntax,
+                                dataSetData: dataSetData,
+                                moveOriginatorAETitle: storeRequest.moveOriginatorAETitle,
+                                moveOriginatorMessageID: storeRequest.moveOriginatorMessageID
+                            )
+                            let storeStatus = try await onInstance(instance)
+                            let storeResponse = CStoreResponse(
+                                messageIDBeingRespondedTo: storeRequest.messageID,
+                                affectedSOPClassUID: ctx.sop,
+                                affectedSOPInstanceUID: storeRequest.affectedSOPInstanceUID,
+                                status: storeStatus,
+                                presentationContextID: message.presentationContextID
+                            )
+                            for rspPDU in fragmenter.fragmentMessage(
+                                commandSet: storeResponse.commandSet,
+                                dataSet: nil,
+                                presentationContextID: message.presentationContextID
+                            ) {
+                                for pdv in rspPDU.presentationDataValues {
+                                    try await association.send(pdv: pdv)
+                                }
+                            }
+                            idleState.touch()
+
+                        case .cGetResponse:
+                            guard message.presentationContextID == getContextID,
+                                  let getResponse = message.asCGetResponse() else {
+                                throw DICOMNetworkError.decodingFailed("Failed to parse C-GET-RSP")
+                            }
+                            let progress = RetrieveProgress(from: getResponse)
+                            let status = getResponse.status
+                            if status.isPending {
+                                try await onProgress?(progress)
+                            } else {
+                                guard index == messages.count - 1, !assembler.isProcessing else {
+                                    throw DICOMNetworkError.decodingFailed("Trailing PDV after terminal C-GET-RSP")
+                                }
+                                let failed = failedSOPInstanceUIDs(from: message.dataSet, transferSyntax: querySyntax)
+                                finalResult = RetrieveResult(
+                                    status: status,
+                                    progress: progress,
+                                    failedSOPInstanceUIDs: failed,
+                                    errorComment: getResponse.commandSet.errorComment
+                                )
+                                break
+                            }
+
+                        default:
+                            throw DICOMNetworkError.decodingFailed(
+                                "Unexpected command during C-GET: \(message.command?.description ?? "unknown")"
+                            )
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                await association.sendCancelBestEffort(
+                    messageIDBeingCancelled: messageID,
+                    presentationContextID: getContextID,
+                    maxPDUSize: maxPDU
+                )
+                throw CancellationError()
+            }
+
+            idleState.disarm()
+            watchdogTask?.cancel()
+            try? await association.release()
+            return finalResult!
+        } catch {
+            try? await association.abort()
+            throw error
+        }
     }
 
     /// Performs C-GET with an explicit retrieve configuration.
@@ -939,7 +1264,10 @@ public enum DICOMRetrieveService {
         configuration: RetrieveConfiguration,
         keys: RetrieveKeys,
         moveDestination: String,
-        onProgress: (@Sendable (RetrieveProgress) -> Void)?
+        messageID: UInt16 = 1,
+        idleTimeout: TimeInterval? = nil,
+        onProgress: (@Sendable (RetrieveProgress) -> Void)?,
+        onProgressAsync: (@Sendable (RetrieveProgress) async throws -> Void)? = nil
     ) async throws -> RetrieveResult {
         
         // Validate the identifier against the information model (PS3.4 C.4.2.1.4.1);
@@ -996,8 +1324,11 @@ public enum DICOMRetrieveService {
                 moveDestination: moveDestination,
                 transferSyntax: acceptedTransferSyntax,
                 sopClassUID: configuration.informationModel.moveSOPClassUID,
+                messageID: messageID,
                 priority: configuration.priority,
-                onProgress: onProgress
+                timeout: idleTimeout ?? configuration.timeout,
+                onProgress: onProgress,
+                onProgressAsync: onProgressAsync
             )
             
             // Release association gracefully
@@ -1021,15 +1352,18 @@ public enum DICOMRetrieveService {
         moveDestination: String,
         transferSyntax: String,
         sopClassUID: String,
+        messageID: UInt16 = 1,
         priority: DIMSEPriority = .medium,
-        onProgress: (@Sendable (RetrieveProgress) -> Void)?
+        timeout: TimeInterval = 60,
+        onProgress: (@Sendable (RetrieveProgress) -> Void)?,
+        onProgressAsync: (@Sendable (RetrieveProgress) async throws -> Void)? = nil
     ) async throws -> RetrieveResult {
         // Build the retrieve identifier data set
         let identifierData = buildRetrieveIdentifier(keys: keys, transferSyntax: transferSyntax)
         
         // Create C-MOVE request (Priority (0000,0700), PS3.7 Table 9.3-9)
         let request = CMoveRequest(
-            messageID: 1,
+            messageID: messageID,
             affectedSOPClassUID: sopClassUID,
             moveDestination: moveDestination,
             priority: priority,
@@ -1052,37 +1386,58 @@ public enum DICOMRetrieveService {
         }
         
         // Receive responses
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
-        while true {
-            let responsePDU = try await association.receive()
-            
-            if let message = try assembler.addPDVs(from: responsePDU) {
-                guard let moveResponse = message.asCMoveResponse() else {
-                    throw DICOMNetworkError.decodingFailed(
-                        "Expected C-MOVE-RSP, got \(message.command?.description ?? "unknown")"
+        do {
+            while true {
+                try Task.checkCancellation()
+                let responsePDU = try await association.receive(timeout: timeout)
+                
+                for message in try assembler.addAllPDVs(from: responsePDU) {
+                    guard let moveResponse = message.asCMoveResponse() else {
+                        throw DICOMNetworkError.decodingFailed(
+                            "Expected C-MOVE-RSP, got \(message.command?.description ?? "unknown")"
+                        )
+                    }
+                    
+                    // Update progress
+                    let progress = RetrieveProgress(from: moveResponse)
+                    onProgress?(progress)
+                    if let onProgressAsync {
+                        try await onProgressAsync(progress)
+                    }
+                    
+                    // Check the status
+                    let status = moveResponse.status
+                    
+                    if status.isPending {
+                        // Pending - continue receiving responses
+                        continue
+                    }
+
+                    // Final response (success, warning, failure or cancel): the
+                    // Identifier may carry the Failed SOP Instance UID List
+                    // (PS3.4 C.4.2.1.4.2, Table C.4-2). A failure status is returned
+                    // in the result, not thrown, so the counters are not lost.
+                    let failed = failedSOPInstanceUIDs(from: message.dataSet, transferSyntax: transferSyntax)
+                    return RetrieveResult(
+                        status: status,
+                        progress: progress,
+                        failedSOPInstanceUIDs: failed,
+                        errorComment: moveResponse.commandSet.errorComment
                     )
                 }
-                
-                // Update progress
-                let progress = RetrieveProgress(from: moveResponse)
-                onProgress?(progress)
-                
-                // Check the status
-                let status = moveResponse.status
-                
-                if status.isPending {
-                    // Pending - continue receiving responses
-                    continue
-                }
-
-                // Final response (success, warning, failure or cancel): the
-                // Identifier may carry the Failed SOP Instance UID List
-                // (PS3.4 C.4.2.1.4.2, Table C.4-2). A failure status is returned
-                // in the result, not thrown, so the counters are not lost.
-                let failed = failedSOPInstanceUIDs(from: message.dataSet, transferSyntax: transferSyntax)
-                return RetrieveResult(status: status, progress: progress, failedSOPInstanceUIDs: failed)
             }
+        } catch is CancellationError {
+            await association.sendCancelBestEffort(
+                messageIDBeingCancelled: messageID,
+                presentationContextID: presentationContextID,
+                maxPDUSize: maxPDUSize
+            )
+            throw CancellationError()
         }
     }
     
@@ -1183,6 +1538,8 @@ public enum DICOMRetrieveService {
                     if let merged {
                         continuation.yield(.completed(merged))
                     }
+                    continuation.finish()
+                } catch is CancellationError {
                     continuation.finish()
                 } catch let error as DICOMNetworkError {
                     continuation.yield(.error(error))
@@ -1326,6 +1683,7 @@ public enum DICOMRetrieveService {
             transferSyntax: acceptedTransferSyntax,
             sopClassUID: configuration.informationModel.getSOPClassUID,
             priority: configuration.priority,
+            timeout: configuration.timeout,
             negotiated: negotiated,
             usableStorageContextIDs: usableStorageContextIDs,
             continuation: continuation
@@ -1345,6 +1703,7 @@ public enum DICOMRetrieveService {
         transferSyntax: String,
         sopClassUID: String,
         priority: DIMSEPriority = .medium,
+        timeout: TimeInterval = 60,
         negotiated: NegotiatedAssociation,
         usableStorageContextIDs: Set<UInt8>? = nil,
         continuation: AsyncStream<GetEvent>.Continuation
@@ -1376,92 +1735,105 @@ public enum DICOMRetrieveService {
         }
         
         // Receive responses and C-STORE sub-operations
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
-        while true {
-            let responsePDU = try await association.receive()
-            
-            if let message = try assembler.addPDVs(from: responsePDU) {
-                // Check what type of message we received
-                switch message.command {
-                case .cGetResponse:
-                    guard let getResponse = message.asCGetResponse() else {
-                        throw DICOMNetworkError.decodingFailed("Failed to parse C-GET-RSP")
-                    }
-                    
-                    // Update progress
-                    let progress = RetrieveProgress(from: getResponse)
-                    continuation.yield(.progress(progress))
-                    
-                    // Check the status
-                    let status = getResponse.status
-                    
-                    if status.isPending {
-                        // Pending - continue receiving
-                        continue
-                    } else {
-                        // Complete (success, warning, failure, or cancel). The final
-                        // Identifier may carry the Failed SOP Instance UID List
-                        // (PS3.4 C.4.3.1.4.2, Table C.4-2).
-                        let failed = failedSOPInstanceUIDs(from: message.dataSet, transferSyntax: transferSyntax)
-                        return RetrieveResult(status: status, progress: progress, failedSOPInstanceUIDs: failed)
-                    }
-                    
-                case .cStoreRequest:
-                    // Incoming C-STORE sub-operation
-                    guard let storeRequest = message.asCStoreRequest() else {
-                        throw DICOMNetworkError.decodingFailed("Failed to parse C-STORE-RQ")
-                    }
-                    
-                    let sopInstanceUID = storeRequest.affectedSOPInstanceUID
-                    let sopClassUID = storeRequest.affectedSOPClassUID
-                    
-                    // Resolve the transfer syntax from the negotiated presentation contexts
-                    let instanceTS = negotiated.acceptedTransferSyntax(
-                        forContextID: message.presentationContextID
-                    ) ?? implicitVRLittleEndianTransferSyntaxUID
-                    
-                    // A sub-operation on a context for which we were not granted the
-                    // SCP role (PS3.7 D.3.3.4) is refused rather than accepted.
-                    let roleAccepted = usableStorageContextIDs?.contains(message.presentationContextID) ?? true
-                    
-                    // Yield the instance data
-                    if roleAccepted, let dataSetData = message.dataSet {
-                        continuation.yield(.instance(
-                            sopInstanceUID: sopInstanceUID,
-                            sopClassUID: sopClassUID,
-                            transferSyntaxUID: instanceTS,
-                            data: dataSetData
-                        ))
-                    }
-                    
-                    // Send C-STORE response
-                    let storeResponse = CStoreResponse(
-                        messageIDBeingRespondedTo: storeRequest.messageID,
-                        affectedSOPClassUID: sopClassUID,
-                        affectedSOPInstanceUID: sopInstanceUID,
-                        status: roleAccepted ? .success : .refusedSOPClassNotSupported,
-                        presentationContextID: message.presentationContextID
-                    )
-                    
-                    let responsePDUs = fragmenter.fragmentMessage(
-                        commandSet: storeResponse.commandSet,
-                        dataSet: nil,
-                        presentationContextID: message.presentationContextID
-                    )
-                    
-                    for pdu in responsePDUs {
-                        for pdv in pdu.presentationDataValues {
-                            try await association.send(pdv: pdv)
+        do {
+            while true {
+                try Task.checkCancellation()
+                let responsePDU = try await association.receive(timeout: timeout)
+                
+                for message in try assembler.addAllPDVs(from: responsePDU) {
+                    // Check what type of message we received
+                    switch message.command {
+                    case .cGetResponse:
+                        guard let getResponse = message.asCGetResponse() else {
+                            throw DICOMNetworkError.decodingFailed("Failed to parse C-GET-RSP")
                         }
+                        
+                        // Update progress
+                        let progress = RetrieveProgress(from: getResponse)
+                        continuation.yield(.progress(progress))
+                        
+                        // Check the status
+                        let status = getResponse.status
+                        
+                        if status.isPending {
+                            // Pending - continue receiving
+                            continue
+                        } else {
+                            // Complete (success, warning, failure, or cancel). The final
+                            // Identifier may carry the Failed SOP Instance UID List
+                            // (PS3.4 C.4.3.1.4.2, Table C.4-2).
+                            let failed = failedSOPInstanceUIDs(from: message.dataSet, transferSyntax: transferSyntax)
+                            return RetrieveResult(status: status, progress: progress, failedSOPInstanceUIDs: failed)
+                        }
+                        
+                    case .cStoreRequest:
+                        // Incoming C-STORE sub-operation
+                        guard let storeRequest = message.asCStoreRequest() else {
+                            throw DICOMNetworkError.decodingFailed("Failed to parse C-STORE-RQ")
+                        }
+                        
+                        let sopInstanceUID = storeRequest.affectedSOPInstanceUID
+                        let sopClassUID = storeRequest.affectedSOPClassUID
+                        
+                        // Resolve the transfer syntax from the negotiated presentation contexts
+                        let instanceTS = negotiated.acceptedTransferSyntax(
+                            forContextID: message.presentationContextID
+                        ) ?? implicitVRLittleEndianTransferSyntaxUID
+                        
+                        // A sub-operation on a context for which we were not granted the
+                        // SCP role (PS3.7 D.3.3.4) is refused rather than accepted.
+                        let roleAccepted = usableStorageContextIDs?.contains(message.presentationContextID) ?? true
+                        
+                        // Yield the instance data
+                        if roleAccepted, let dataSetData = message.dataSet {
+                            continuation.yield(.instance(
+                                sopInstanceUID: sopInstanceUID,
+                                sopClassUID: sopClassUID,
+                                transferSyntaxUID: instanceTS,
+                                data: dataSetData
+                            ))
+                        }
+                        
+                        // Send C-STORE response
+                        let storeResponse = CStoreResponse(
+                            messageIDBeingRespondedTo: storeRequest.messageID,
+                            affectedSOPClassUID: sopClassUID,
+                            affectedSOPInstanceUID: sopInstanceUID,
+                            status: roleAccepted ? .success : .refusedSOPClassNotSupported,
+                            presentationContextID: message.presentationContextID
+                        )
+                        
+                        let responsePDUs = fragmenter.fragmentMessage(
+                            commandSet: storeResponse.commandSet,
+                            dataSet: nil,
+                            presentationContextID: message.presentationContextID
+                        )
+                        
+                        for pdu in responsePDUs {
+                            for pdv in pdu.presentationDataValues {
+                                try await association.send(pdv: pdv)
+                            }
+                        }
+                        
+                    default:
+                        throw DICOMNetworkError.decodingFailed(
+                            "Unexpected command during C-GET: \(message.command?.description ?? "unknown")"
+                        )
                     }
-                    
-                default:
-                    throw DICOMNetworkError.decodingFailed(
-                        "Unexpected command during C-GET: \(message.command?.description ?? "unknown")"
-                    )
                 }
             }
+        } catch is CancellationError {
+            await association.sendCancelBestEffort(
+                messageIDBeingCancelled: 1,
+                presentationContextID: presentationContextID,
+                maxPDUSize: maxPDUSize
+            )
+            throw CancellationError()
         }
     }
     

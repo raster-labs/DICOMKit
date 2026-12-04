@@ -131,6 +131,11 @@ protocol DICOMConnectionTransport: AnyObject, Sendable {
     )
     func cancel()
     func forceCancel()
+    var isCancelled: Bool { get }
+}
+
+extension DICOMConnectionTransport {
+    var isCancelled: Bool { false }
 }
 
 private final class NetworkFrameworkDICOMConnectionTransport: DICOMConnectionTransport,
@@ -194,6 +199,13 @@ private final class NetworkFrameworkDICOMConnectionTransport: DICOMConnectionTra
 
     func forceCancel() {
         connection.forceCancel()
+    }
+
+    var isCancelled: Bool {
+        if case .cancelled = connection.state {
+            return true
+        }
+        return false
     }
 }
 
@@ -676,7 +688,18 @@ public final class DICOMConnection: @unchecked Sendable {
                     resumeOnce.resume(with: .success(()))
                 }
             }
+            if transport.isCancelled {
+                state = .disconnected
+                transport.setStateUpdateHandler(nil)
+                resumeOnce.resume(with: .success(()))
+                return
+            }
             transport.cancel()
+            if transport.isCancelled {
+                state = .disconnected
+                transport.setStateUpdateHandler(nil)
+                resumeOnce.resume(with: .success(()))
+            }
         }
     }
     

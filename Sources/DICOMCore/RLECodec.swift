@@ -163,7 +163,9 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         switch decodingLimits.validateManagedOutcome(
             encodedByteCount: frameData.count,
             descriptor: descriptor,
-            frameIndex: frameIndex
+            frameIndex: frameIndex,
+            allowOneBit: true,
+            allow32Bit: true
         ) {
         case .success(let value): expectedBytes = value
         case .failure(let failure): return .failure(failure)
@@ -274,7 +276,13 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
     /// - Returns: Uncompressed pixel data
     /// - Throws: `DICOMError` if decoding fails
     public func decodeFrame(_ frameData: Data, descriptor: PixelDataDescriptor, frameIndex: Int) throws -> Data {
-        let expectedBytes = try decodingLimits.validate(frameData, descriptor: descriptor, frameIndex: frameIndex)
+        let expectedBytes = try decodingLimits.validate(
+            frameData,
+            descriptor: descriptor,
+            frameIndex: frameIndex,
+            allowOneBit: true,
+            allow32Bit: true
+        )
         var output = Data(count: expectedBytes)
         let written = try output.withUnsafeMutableBytes { dstBuffer in
             try decodeFrame(frameData, descriptor: descriptor, frameIndex: frameIndex, into: dstBuffer)
@@ -293,7 +301,13 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         into destination: UnsafeMutableRawBufferPointer
     ) throws -> Int {
         try Task.checkCancellation()
-        let expectedBytes = try decodingLimits.validate(frameData, descriptor: descriptor, frameIndex: frameIndex)
+        let expectedBytes = try decodingLimits.validate(
+            frameData,
+            descriptor: descriptor,
+            frameIndex: frameIndex,
+            allowOneBit: true,
+            allow32Bit: true
+        )
         guard destination.count >= expectedBytes, destination.baseAddress != nil else {
             throw DICOMError.limitExceeded(
                 "Caller-owned destination too small: \(destination.count) bytes for \(expectedBytes)-byte frame"
@@ -352,17 +366,51 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
     /// Whether this encoder can produce RLE Lossless for the given pixel layout.
     ///
     /// RLE Lossless allows up to 15 segments (`bytesPerSample * samplesPerPixel`)
-    /// and 8- or 16-bit samples. RLE is always lossless, so the quality setting
-    /// is irrelevant. Reference: DICOM PS3.5 Annex G.
+    /// and 1-bit packed (monochrome unsigned), 8-bit, 16-bit, or 32-bit samples.
+    /// RLE is always lossless, so the quality setting is irrelevant. Reference: DICOM PS3.5 Annex G.
     public func canEncode(with configuration: CompressionConfiguration, descriptor: PixelDataDescriptor) -> Bool {
         guard descriptor.rows > 0, descriptor.columns > 0 else { return false }
-        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 else { return false }
-        let (segments, segOverflow) = descriptor.bytesPerSample.multipliedReportingOverflow(by: descriptor.samplesPerPixel)
-        guard !segOverflow, (1...15).contains(segments) else { return false }
         let (pixels, pixOverflow) = descriptor.rows.multipliedReportingOverflow(by: descriptor.columns)
         guard !pixOverflow, pixels > 0 else { return false }
+        if descriptor.bitsAllocated == 1 {
+            return descriptor.samplesPerPixel == 1
+                && descriptor.bitsStored == 1
+                && descriptor.highBit == 0
+                && !descriptor.isSigned
+        }
+        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 || descriptor.bitsAllocated == 32 else {
+            return false
+        }
+        let bytesPerSample = descriptor.bitsAllocated / 8
+        let (segments, segOverflow) = bytesPerSample.multipliedReportingOverflow(by: descriptor.samplesPerPixel)
+        guard !segOverflow, (1...15).contains(segments) else { return false }
         let (_, bytesOverflow) = pixels.multipliedReportingOverflow(by: segments)
         return !bytesOverflow
+    }
+
+    /// Encodes all frames, using packed 1-bit frame strides (`(rows * columns + 7) / 8`)
+    /// when `bitsAllocated == 1` per PS3.5 Section 8.1.1.
+    public func encode(
+        _ pixelData: Data,
+        descriptor: PixelDataDescriptor,
+        configuration: CompressionConfiguration = .default
+    ) throws -> [Data] {
+        let geometry = try Self.validateGeometry(descriptor)
+        let stride = geometry.bytesPerFrame
+        let baseIndex = pixelData.startIndex
+        var frames: [Data] = []
+        frames.reserveCapacity(descriptor.numberOfFrames)
+        for frameIndex in 0..<descriptor.numberOfFrames {
+            let (relStart, startOverflow) = frameIndex.multipliedReportingOverflow(by: stride)
+            guard !startOverflow, relStart < pixelData.count else {
+                throw DICOMError.parsingFailed("Insufficient pixel data for RLE frame \(frameIndex)")
+            }
+            let (relEndRaw, endOverflow) = relStart.addingReportingOverflow(stride)
+            let relEnd = endOverflow ? pixelData.count : min(relEndRaw, pixelData.count)
+            let slice = Data(pixelData[(baseIndex + relStart)..<(baseIndex + relEnd)])
+            frames.append(try encodeFrame(slice, descriptor: descriptor, frameIndex: frameIndex, configuration: configuration))
+        }
+        return frames
     }
 
     /// Encodes a single frame to RLE Lossless via `SwiftRLE`.
@@ -382,6 +430,7 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         let rleLimits = Self.makeEncodeResourceLimits(
             decodedByteCount: max(frameData.count, geometry.bytesPerFrame),
             pixelsPerFrame: geometry.pixelsPerFrame,
+            segmentByteCount: geometry.segmentByteCount,
             rows: descriptor.rows,
             columns: descriptor.columns,
             expectedSegments: geometry.expectedSegments,
@@ -446,6 +495,21 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
             copyPolicy: .requireSharedStorage
         )
 
+        let rowBytesHint: Int?
+        let rowCountHint: Int?
+        if geometry.isOneBitPacked {
+            if descriptor.columns % 8 == 0 && (descriptor.columns / 8) * descriptor.rows == geometry.segmentByteCount {
+                rowBytesHint = descriptor.columns / 8
+                rowCountHint = descriptor.rows
+            } else {
+                rowBytesHint = nil
+                rowCountHint = nil
+            }
+        } else {
+            rowBytesHint = descriptor.columns
+            rowCountHint = descriptor.rows
+        }
+
         var encodedSegments: [Data] = []
         encodedSegments.reserveCapacity(geometry.expectedSegments)
         for plane in planes {
@@ -453,8 +517,8 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
             do {
                 encodedPlane = try packBitsEncoder.encodeSynchronously(
                     plane,
-                    rowBytes: descriptor.columns,
-                    rowCount: descriptor.rows,
+                    rowBytes: rowBytesHint,
+                    rowCount: rowCountHint,
                     options: encodeOptions
                 )
             } catch is CancellationError {
@@ -493,9 +557,11 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
     // MARK: - Internal SwiftRLE Delegation Helpers
 
     private struct ValidatedRLEGeometry: Sendable {
+        let isOneBitPacked: Bool
         let bytesPerSample: Int
         let samplesPerPixel: Int
         let pixelsPerFrame: Int
+        let segmentByteCount: Int
         let expectedSegments: Int
         let bytesPerFrame: Int
     }
@@ -504,8 +570,30 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         guard descriptor.rows > 0, descriptor.columns > 0 else {
             throw DICOMError.parsingFailed("RLE frame dimensions must be positive (\(descriptor.columns)x\(descriptor.rows))")
         }
-        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 else {
-            throw DICOMError.parsingFailed("RLE requires 8- or 16-bit allocated samples (got \(descriptor.bitsAllocated))")
+        let (pixelsPerFrame, pixOverflow) = descriptor.rows.multipliedReportingOverflow(by: descriptor.columns)
+        guard !pixOverflow, pixelsPerFrame > 0 else {
+            throw DICOMError.limitExceeded("RLE pixel count overflow")
+        }
+        if descriptor.bitsAllocated == 1 {
+            guard descriptor.samplesPerPixel == 1,
+                  descriptor.bitsStored == 1,
+                  descriptor.highBit == 0,
+                  !descriptor.isSigned else {
+                throw DICOMError.parsingFailed("1-bit RLE requires unsigned monochrome BitsStored=1 HighBit=0")
+            }
+            let packedBytes = (pixelsPerFrame - 1) / 8 + 1
+            return ValidatedRLEGeometry(
+                isOneBitPacked: true,
+                bytesPerSample: 1,
+                samplesPerPixel: 1,
+                pixelsPerFrame: pixelsPerFrame,
+                segmentByteCount: packedBytes,
+                expectedSegments: 1,
+                bytesPerFrame: packedBytes
+            )
+        }
+        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 || descriptor.bitsAllocated == 32 else {
+            throw DICOMError.parsingFailed("RLE requires 1-, 8-, 16-, or 32-bit allocated samples (got \(descriptor.bitsAllocated))")
         }
         let bytesPerSample = descriptor.bitsAllocated / 8
         let samplesPerPixel = descriptor.samplesPerPixel
@@ -513,18 +601,16 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         guard !segOverflow, (1...15).contains(expectedSegments) else {
             throw DICOMError.parsingFailed("RLE cannot represent \(expectedSegments) segments (must be 1...15)")
         }
-        let (pixelsPerFrame, pixOverflow) = descriptor.rows.multipliedReportingOverflow(by: descriptor.columns)
-        guard !pixOverflow, pixelsPerFrame > 0 else {
-            throw DICOMError.limitExceeded("RLE pixel count overflow")
-        }
         let (bytesPerFrame, bytesOverflow) = pixelsPerFrame.multipliedReportingOverflow(by: expectedSegments)
         guard !bytesOverflow, bytesPerFrame > 0 else {
             throw DICOMError.limitExceeded("RLE frame byte count overflow")
         }
         return ValidatedRLEGeometry(
+            isOneBitPacked: false,
             bytesPerSample: bytesPerSample,
             samplesPerPixel: samplesPerPixel,
             pixelsPerFrame: pixelsPerFrame,
+            segmentByteCount: pixelsPerFrame,
             expectedSegments: expectedSegments,
             bytesPerFrame: bytesPerFrame
         )
@@ -533,8 +619,32 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
     private static func validateGeometryManaged(
         _ descriptor: PixelDataDescriptor
     ) -> DICOMManagedOutcome<ValidatedRLEGeometry> {
-        guard descriptor.rows > 0, descriptor.columns > 0,
-              descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 else {
+        guard descriptor.rows > 0, descriptor.columns > 0 else {
+            return .failure(DICOMManagedFailure(.invalidDescriptor, 301))
+        }
+        let (pixelsPerFrame, pixOverflow) = descriptor.rows.multipliedReportingOverflow(by: descriptor.columns)
+        guard !pixOverflow, pixelsPerFrame > 0 else {
+            return .failure(DICOMManagedFailure(.limitExceeded, 301))
+        }
+        if descriptor.bitsAllocated == 1 {
+            guard descriptor.samplesPerPixel == 1,
+                  descriptor.bitsStored == 1,
+                  descriptor.highBit == 0,
+                  !descriptor.isSigned else {
+                return .failure(DICOMManagedFailure(.invalidDescriptor, 301))
+            }
+            let packedBytes = (pixelsPerFrame - 1) / 8 + 1
+            return .success(ValidatedRLEGeometry(
+                isOneBitPacked: true,
+                bytesPerSample: 1,
+                samplesPerPixel: 1,
+                pixelsPerFrame: pixelsPerFrame,
+                segmentByteCount: packedBytes,
+                expectedSegments: 1,
+                bytesPerFrame: packedBytes
+            ))
+        }
+        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 || descriptor.bitsAllocated == 32 else {
             return .failure(DICOMManagedFailure(.invalidDescriptor, 301))
         }
         let bytesPerSample = descriptor.bitsAllocated / 8
@@ -543,18 +653,16 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         guard !segOverflow, (1...15).contains(expectedSegments) else {
             return .failure(DICOMManagedFailure(.invalidDescriptor, 301, expectedSegments))
         }
-        let (pixelsPerFrame, pixOverflow) = descriptor.rows.multipliedReportingOverflow(by: descriptor.columns)
-        guard !pixOverflow, pixelsPerFrame > 0 else {
-            return .failure(DICOMManagedFailure(.limitExceeded, 301))
-        }
         let (bytesPerFrame, bytesOverflow) = pixelsPerFrame.multipliedReportingOverflow(by: expectedSegments)
         guard !bytesOverflow, bytesPerFrame > 0 else {
             return .failure(DICOMManagedFailure(.limitExceeded, 301))
         }
         return .success(ValidatedRLEGeometry(
+            isOneBitPacked: false,
             bytesPerSample: bytesPerSample,
             samplesPerPixel: samplesPerPixel,
             pixelsPerFrame: pixelsPerFrame,
+            segmentByteCount: pixelsPerFrame,
             expectedSegments: expectedSegments,
             bytesPerFrame: bytesPerFrame
         ))
@@ -733,6 +841,7 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         let bytesPerSample = geometry.bytesPerSample
         let samplesPerPixel = geometry.samplesPerPixel
         let pixelsPerFrame = geometry.pixelsPerFrame
+        let segmentByteCount = geometry.segmentByteCount
         let byPlane = descriptor.planarConfiguration != 0 && samplesPerPixel > 1
         let planeSize = pixelsPerFrame * bytesPerSample
 
@@ -746,7 +855,7 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
                 decoder: packBitsDecoder,
                 segmentBase: segPtr,
                 segmentLength: segCount,
-                expectedLength: pixelsPerFrame,
+                expectedLength: segmentByteCount,
                 options: decodeOptions
             )
 
@@ -756,12 +865,14 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
             let byteIndex = bytesPerSample - 1 - (segIdx % bytesPerSample)
 
             try decodedPlane.withUnsafeBytes { planeRaw in
-                guard planeRaw.count == pixelsPerFrame,
+                guard planeRaw.count == segmentByteCount,
                       let planeBase = planeRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     throw DICOMError.parsingFailed("SwiftRLE PackBits decoded plane length mismatch")
                 }
 
-                if samplesPerPixel == 1 && bytesPerSample == 1 {
+                if geometry.isOneBitPacked {
+                    dstBase.update(from: planeBase, count: segmentByteCount)
+                } else if samplesPerPixel == 1 && bytesPerSample == 1 {
                     dstBase.update(from: planeBase, count: pixelsPerFrame)
                 } else if samplesPerPixel == 1 && bytesPerSample == 2 {
                     for p in 0..<pixelsPerFrame {
@@ -853,6 +964,9 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         descriptor: PixelDataDescriptor,
         limits: SwiftRLE.ResourceLimits
     ) throws -> SwiftRLE.RLEFrameDescriptor {
+        guard descriptor.bitsAllocated == 8 || descriptor.bitsAllocated == 16 else {
+            throw SwiftRLE.CodecError(.unsupportedFeature, "\(descriptor.bitsAllocated)-bit RLE uses PackBits plane fallback.")
+        }
         let components: [SwiftRLE.ComponentRole]
         let colour: SwiftRLE.ColourInterpretation
         let sampleType: SwiftRLE.SampleType
@@ -930,14 +1044,16 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
     private static func makeEncodeResourceLimits(
         decodedByteCount: Int,
         pixelsPerFrame: Int,
+        segmentByteCount: Int,
         rows: Int,
         columns: Int,
         expectedSegments: Int,
         maximumWorkers: Int? = nil
     ) -> SwiftRLE.ResourceLimits {
+        let segWorst = segmentByteCount + (segmentByteCount + 127) / 128 + 2
         let rowBound = columns + (columns + 2) / 3
         let segBound = rowBound.multipliedReportingOverflow(by: rows)
-        let worstSegment = segBound.overflow ? decodedByteCount * 2 : (segBound.partialValue + 1)
+        let worstSegment = max(segWorst, segBound.overflow ? decodedByteCount * 2 : (segBound.partialValue + 1))
         let totalWorst = worstSegment.multipliedReportingOverflow(by: expectedSegments)
         let estimatedMaxCompressed = totalWorst.overflow ? decodedByteCount * 2 : (64 + totalWorst.partialValue)
         return makeResourceLimits(
@@ -955,6 +1071,14 @@ public struct RLECodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         descriptor: PixelDataDescriptor,
         geometry: ValidatedRLEGeometry
     ) -> [Data] {
+        if geometry.isOneBitPacked {
+            var packed = Data(count: geometry.segmentByteCount)
+            let copyCount = min(frameData.count, geometry.segmentByteCount)
+            if copyCount > 0 {
+                packed.replaceSubrange(0..<copyCount, with: frameData.prefix(copyCount))
+            }
+            return [packed]
+        }
         let bytesPerSample = geometry.bytesPerSample
         let samplesPerPixel = geometry.samplesPerPixel
         let pixelsPerFrame = geometry.pixelsPerFrame

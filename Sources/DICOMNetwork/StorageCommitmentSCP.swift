@@ -51,6 +51,11 @@ public struct StorageCommitmentSCPConfiguration: Sendable, Hashable {
     /// Connection timeout in seconds for the reverse association (default: 30)
     public let reverseAssociationTimeout: TimeInterval
 
+#if canImport(Network)
+    /// Optional TLS configuration for incoming N-ACTION and reverse N-EVENT-REPORT connections
+    public let tlsConfiguration: TLSConfiguration?
+#endif
+
     /// Default Implementation Class UID for DICOMKit Storage Commitment SCP
     public static let defaultImplementationClassUID = DICOMNetworkImplementation.classUID
 
@@ -93,20 +98,57 @@ public struct StorageCommitmentSCPConfiguration: Sendable, Hashable {
         self.callingAEBlacklist = callingAEBlacklist
         self.eventReportDestination = eventReportDestination
         self.reverseAssociationTimeout = reverseAssociationTimeout
+#if canImport(Network)
+        self.tlsConfiguration = nil
+#endif
     }
+
+#if canImport(Network)
+    /// Creates a Storage Commitment SCP configuration with an explicit TLS transport policy.
+    public init(
+        aeTitle: AETitle,
+        port: UInt16 = dicomAlternativePort,
+        maxPDUSize: UInt32 = defaultMaxPDUSize,
+        implementationClassUID: String = defaultImplementationClassUID,
+        implementationVersionName: String? = defaultImplementationVersionName,
+        maxConcurrentAssociations: Int = 10,
+        callingAEWhitelist: Set<String>? = nil,
+        callingAEBlacklist: Set<String>? = nil,
+        eventReportDestination: (@Sendable (String) -> (host: String, port: UInt16)?)? = nil,
+        reverseAssociationTimeout: TimeInterval = 30,
+        tlsConfiguration: TLSConfiguration?
+    ) {
+        self.aeTitle = aeTitle
+        self.port = port
+        self.maxPDUSize = maxPDUSize
+        self.implementationClassUID = implementationClassUID
+        self.implementationVersionName = implementationVersionName
+        self.maxConcurrentAssociations = max(1, maxConcurrentAssociations)
+        self.callingAEWhitelist = callingAEWhitelist
+        self.callingAEBlacklist = callingAEBlacklist
+        self.eventReportDestination = eventReportDestination
+        self.reverseAssociationTimeout = reverseAssociationTimeout
+        self.tlsConfiguration = tlsConfiguration
+    }
+#endif
 
     // Hashable/Equatable over the value fields only (the resolver closure is excluded)
 
     public static func == (lhs: StorageCommitmentSCPConfiguration, rhs: StorageCommitmentSCPConfiguration) -> Bool {
-        lhs.aeTitle == rhs.aeTitle &&
-        lhs.port == rhs.port &&
-        lhs.maxPDUSize == rhs.maxPDUSize &&
-        lhs.implementationClassUID == rhs.implementationClassUID &&
-        lhs.implementationVersionName == rhs.implementationVersionName &&
-        lhs.maxConcurrentAssociations == rhs.maxConcurrentAssociations &&
-        lhs.callingAEWhitelist == rhs.callingAEWhitelist &&
-        lhs.callingAEBlacklist == rhs.callingAEBlacklist &&
-        lhs.reverseAssociationTimeout == rhs.reverseAssociationTimeout
+        let baseEqual = lhs.aeTitle == rhs.aeTitle &&
+            lhs.port == rhs.port &&
+            lhs.maxPDUSize == rhs.maxPDUSize &&
+            lhs.implementationClassUID == rhs.implementationClassUID &&
+            lhs.implementationVersionName == rhs.implementationVersionName &&
+            lhs.maxConcurrentAssociations == rhs.maxConcurrentAssociations &&
+            lhs.callingAEWhitelist == rhs.callingAEWhitelist &&
+            lhs.callingAEBlacklist == rhs.callingAEBlacklist &&
+            lhs.reverseAssociationTimeout == rhs.reverseAssociationTimeout
+#if canImport(Network)
+        return baseEqual && lhs.tlsConfiguration == rhs.tlsConfiguration
+#else
+        return baseEqual
+#endif
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -119,6 +161,9 @@ public struct StorageCommitmentSCPConfiguration: Sendable, Hashable {
         hasher.combine(callingAEWhitelist)
         hasher.combine(callingAEBlacklist)
         hasher.combine(reverseAssociationTimeout)
+#if canImport(Network)
+        hasher.combine(tlsConfiguration)
+#endif
     }
     
     /// Checks if a calling AE title is allowed
@@ -367,7 +412,8 @@ public actor StorageCommitmentServer {
         
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
-        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        let tlsOptions = try configuration.tlsConfiguration?.makeNWProtocolTLSOptions()
+        let parameters = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = nil
         
@@ -399,13 +445,29 @@ public actor StorageCommitmentServer {
         guard isRunning else { return }
         
         if let listener = listener {
+            let stopResumed = LockedFlag()
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 listener.stateUpdateHandler = { state in
                     if case .cancelled = state {
+                        guard stopResumed.trySet() else { return }
+                        listener.stateUpdateHandler = nil
                         continuation.resume()
                     }
                 }
+                if case .cancelled = listener.state {
+                    if stopResumed.trySet() {
+                        listener.stateUpdateHandler = nil
+                        continuation.resume()
+                    }
+                    return
+                }
                 listener.cancel()
+                if case .cancelled = listener.state {
+                    if stopResumed.trySet() {
+                        listener.stateUpdateHandler = nil
+                        continuation.resume()
+                    }
+                }
             }
         }
         listener = nil
@@ -569,11 +631,8 @@ actor CommitmentSCPAssociation {
     }
     
     func start() async {
-        connection.start(queue: .global(qos: .userInitiated))
-
-        // Wait for the accepted connection to be ready before any I/O; writes
-        // issued earlier are not delivered. Guard the resume so a terminal
-        // transition right after .ready cannot resume the continuation twice.
+        // Install stateUpdateHandler BEFORE starting the connection so an immediate
+        // loopback `.ready` transition can never be missed and hang the continuation.
         let resumed = LockedFlag()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             connection.stateUpdateHandler = { state in
@@ -585,6 +644,7 @@ actor CommitmentSCPAssociation {
                     break
                 }
             }
+            connection.start(queue: .global(qos: .userInitiated))
         }
         connection.stateUpdateHandler = nil
 
@@ -1049,7 +1109,8 @@ actor CommitmentSCPAssociation {
             maxPDUSize: configuration.maxPDUSize,
             implementationClassUID: configuration.implementationClassUID,
             implementationVersionName: configuration.implementationVersionName,
-            timeout: configuration.reverseAssociationTimeout
+            timeout: configuration.reverseAssociationTimeout,
+            tlsConfiguration: configuration.tlsConfiguration
         )
         let association = Association(configuration: associationConfig)
         
@@ -1111,9 +1172,12 @@ actor CommitmentSCPAssociation {
             }
             
             // Wait for N-EVENT-REPORT-RSP
-            let assembler = MessageAssembler()
+            let assembler = MessageAssembler(
+                maxCommandBytes: association.configuration.maxCommandBytes,
+                maxDataSetBytes: association.configuration.maxDataSetBytes
+            )
             responseLoop: while true {
-                let responsePDU = try await association.receive()
+                let responsePDU = try await association.receive(timeout: configuration.reverseAssociationTimeout)
                 guard let message = try assembler.addPDVs(from: responsePDU) else { continue }
                 guard message.command == .nEventReportResponse else {
                     throw DICOMNetworkError.decodingFailed(

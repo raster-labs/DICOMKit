@@ -44,6 +44,62 @@ public struct BoundedDICOMFile: ~Copyable, @unchecked Sendable {
     public func validateSourceOutcome(cancellation: DICOMCancellation = .never) -> DICOMManagedOutcome<Void> {
         storage.capture.source.withCancellation(cancellation).validate()
     }
+    /// Acquire one encapsulated frame from `(7FE0,0010)` with automatic Extended Offset Table
+    /// `(7FE0,0001)` / `(7FE0,0002)` support when present (enforcing BOT/EOT exclusivity per PS3.5 A.4),
+    /// falling back to Basic Offset Table traversal otherwise.
+    public func readEncapsulatedFrameOutcome(
+        at frame: Int,
+        numberOfFrames: Int,
+        maximumBytes: Int = 64 * 1024 * 1024,
+        cancellation: DICOMCancellation = .never
+    ) -> DICOMParserOutcome<DICOMByteBuffer> {
+        if let failure = cancellation.failure { return .failure(.managed(failure)) }
+        let ds: BoundedDICOMDataSet
+        switch dataSetOutcome() {
+        case .success(let value): ds = value
+        case .failure(let failure): return .failure(failure)
+        }
+        let pixelElement: BoundedDICOMElement
+        switch ds.elementOutcome(for: .pixelData) {
+        case .success(let maybeEl):
+            guard let el = maybeEl else { return .failure(.managed(DICOMManagedFailure(.invalidRange))) }
+            pixelElement = el
+        case .failure(let failure):
+            return .failure(failure)
+        }
+        let eotTag = Tag(group: 0x7FE0, element: 0x0001)
+        let eotLenTag = Tag(group: 0x7FE0, element: 0x0002)
+        let eotElement: BoundedDICOMElement?
+        switch ds.elementOutcome(for: eotTag) {
+        case .success(let v): eotElement = v
+        case .failure(let f): return .failure(f)
+        }
+        let eotLenElement: BoundedDICOMElement?
+        switch ds.elementOutcome(for: eotLenTag) {
+        case .success(let v): eotLenElement = v
+        case .failure(let f): return .failure(f)
+        }
+        if let eotEl = eotElement {
+            return pixelElement.readFrameWithExtendedOffsetTableOutcome(
+                at: frame,
+                numberOfFrames: numberOfFrames,
+                extendedOffsetTableElement: eotEl,
+                extendedOffsetTableLengthsElement: eotLenElement,
+                maximumBytes: maximumBytes,
+                cancellation: cancellation
+            )
+        }
+        // PS3.5 Section A.4: Extended Offset Table Lengths (7FE0,0002) shall not be present without (7FE0,0001).
+        if eotLenElement != nil {
+            return .failure(.managed(DICOMManagedFailure(.malformed)))
+        }
+        return pixelElement.readFrameOutcome(
+            at: frame,
+            numberOfFrames: numberOfFrames,
+            maximumBytes: maximumBytes,
+            cancellation: cancellation
+        )
+    }
     /// Throwing compatibility adapter outside the qualified core.
     public func fileMetaInformation() throws(DICOMParserFailure) -> BoundedDICOMDataSet {
         try fileMetaInformationOutcome().get()
@@ -264,6 +320,146 @@ public struct BoundedDICOMElement: ~Copyable, @unchecked Sendable {
                 return .failure(.managed(failure))
             }
             offset += range.count
+        }
+        if case .failure(let failure) = index.source.validate() { return .failure(.managed(failure)) }
+        return .success(output)
+    }
+
+    /// Acquire one frame using the Extended Offset Table `(7FE0,0001)` and optional
+    /// Extended Offset Table Lengths `(7FE0,0002)` per PS3.5 Section A.4, enforcing BOT/EOT
+    /// exclusivity and trimming a verified single trailing even-length pad byte when logical
+    /// frame length is odd.
+    public func readFrameWithExtendedOffsetTableOutcome(
+        at frame: Int,
+        numberOfFrames: Int,
+        extendedOffsetTableElement: borrowing BoundedDICOMElement,
+        extendedOffsetTableLengthsElement: borrowing BoundedDICOMElement?,
+        maximumBytes: Int = 64 * 1024 * 1024,
+        cancellation: DICOMCancellation = .never
+    ) -> DICOMParserOutcome<DICOMByteBuffer> {
+        let index = storage.capture.withCancellation(cancellation), record = self.record
+        if let failure = cancellation.failure { return .failure(.managed(failure)) }
+        guard let bot = record.botRange, frame >= 0, frame < numberOfFrames, maximumBytes >= 0 else {
+            return .failure(.managed(DICOMManagedFailure(.invalidRange)))
+        }
+        // PS3.5 Section A.4: Extended Offset Table is only valid when the Basic Offset Table is empty.
+        guard bot.isEmpty else {
+            return .failure(.managed(DICOMManagedFailure(.malformed)))
+        }
+        let eotRange = extendedOffsetTableElement.record.range
+        guard eotRange.count % 8 == 0, eotRange.count / 8 == numberOfFrames else {
+            return .failure(.managed(DICOMManagedFailure(.malformed)))
+        }
+        var cursor = DICOMParserInput(source: index.source)
+        var selected: Range<Int>?, traversalFailure: DICOMParserFailure?
+        let valid = EncapsulatedPixelData.visitFrameGroups(
+            numberOfFrames: numberOfFrames,
+            fragmentCount: record.fragmentCount,
+            fragmentLength: { position in
+                if let failure = cancellation.failure { traversalFailure = .managed(failure); return nil }
+                return index.fragments[record.firstFragment + position].range.count
+            },
+            offsetCount: eotRange.count / 8,
+            offsetAt: { position in
+                if let failure = cancellation.failure { traversalFailure = .managed(failure); return nil }
+                let byteOffset = eotRange.lowerBound + position * 8
+                let lo: UInt32?
+                switch cursor.readUInt32LE(at: byteOffset) {
+                case .failure(let f): traversalFailure = f; return nil
+                case .success(let v): lo = v
+                }
+                let hi: UInt32?
+                switch cursor.readUInt32LE(at: byteOffset + 4) {
+                case .failure(let f): traversalFailure = f; return nil
+                case .success(let v): hi = v
+                }
+                guard let lo, let hi else {
+                    traversalFailure = .managed(DICOMManagedFailure(.unexpectedEnd)); return nil
+                }
+                return UInt64(lo) | (UInt64(hi) << 32)
+            },
+            extended: true
+        ) { position, range, _ in
+            if let failure = cancellation.failure { traversalFailure = .managed(failure); return false }
+            if position == frame { selected = range }
+            return true
+        }
+        if let failure = traversalFailure { return .failure(failure) }
+        guard valid, let selected else { return .failure(.managed(DICOMManagedFailure(.malformed))) }
+
+        var total = 0
+        for fragment in selected {
+            if let failure = cancellation.failure { return .failure(.managed(failure)) }
+            let length = index.fragments[record.firstFragment + fragment].range.count
+            guard total <= maximumBytes, length <= maximumBytes - total else {
+                return .failure(.managed(DICOMManagedFailure(.limitExceeded, maximumBytes)))
+            }
+            total += length
+        }
+
+        // Optional (7FE0,0002) logical length validation & single odd-byte pad trimming
+        var logicalTotal = total
+        switch extendedOffsetTableLengthsElement {
+        case .some(let lenEl):
+            let lenRange = lenEl.record.range
+            guard lenRange.count == numberOfFrames * 8 else {
+                return .failure(.managed(DICOMManagedFailure(.malformed)))
+            }
+            let pos = lenRange.lowerBound + frame * 8
+            guard case .success(let loOpt) = cursor.readUInt32LE(at: pos),
+                  case .success(let hiOpt) = cursor.readUInt32LE(at: pos + 4),
+                  let lo = loOpt, let hi = hiOpt else {
+                return .failure(.managed(DICOMManagedFailure(.unexpectedEnd)))
+            }
+            let declared64 = UInt64(lo) | (UInt64(hi) << 32)
+            guard let declared = Int(exactly: declared64), declared > 0 else {
+                return .failure(.managed(DICOMManagedFailure(.malformed)))
+            }
+            if declared == total {
+                logicalTotal = total
+            } else if total > declared && (total - declared == 1) && (declared % 2 == 1) {
+                // Verify the trailing even-length pad byte is strictly 0x00 per PS3.5 A.4
+                guard let lastNonEmpty = selected.reversed().first(where: { index.fragments[record.firstFragment + $0].range.count > 0 }) else {
+                    return .failure(.managed(DICOMManagedFailure(.malformed)))
+                }
+                let lastRange = index.fragments[record.firstFragment + lastNonEmpty].range
+                var padByte: UInt8 = 1
+                let padCopyResult = withUnsafeMutableBytes(of: &padByte) { ptr in
+                    index.source.copy((lastRange.upperBound - 1)..<lastRange.upperBound, to: ptr)
+                }
+                if case .failure(let failure) = padCopyResult {
+                    return .failure(.managed(failure))
+                }
+                guard padByte == 0x00 else {
+                    return .failure(.managed(DICOMManagedFailure(.malformed)))
+                }
+                logicalTotal = declared
+            } else {
+                return .failure(.managed(DICOMManagedFailure(.malformed)))
+            }
+        case .none:
+            break
+        }
+
+        if case .failure(let failure) = index.source.validate() { return .failure(.managed(failure)) }
+        var failure = DICOMManagedFailure(.invalidOptions)
+        guard let output = index.source.withBorrowedBudget({ budget in
+            DICOMByteBuffer.admit(count: logicalTotal, budget: budget, resource: .encoded)
+        }).takeValue(failure: &failure) else { return .failure(.managed(failure)) }
+        let bytes = output.unsafeMutableBytes
+        var offset = 0
+        for fragment in selected {
+            guard offset < logicalTotal else { break }
+            let range = index.fragments[record.firstFragment + fragment].range
+            let copyCount = min(range.count, logicalTotal - offset)
+            let subrange = range.lowerBound..<(range.lowerBound + copyCount)
+            if case .failure(let failure) = index.source.copy(
+                subrange,
+                to: UnsafeMutableRawBufferPointer(rebasing: bytes[offset..<(offset + copyCount)])
+            ) {
+                return .failure(.managed(failure))
+            }
+            offset += copyCount
         }
         if case .failure(let failure) = index.source.validate() { return .failure(.managed(failure)) }
         return .success(output)

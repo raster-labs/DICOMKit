@@ -859,4 +859,10 @@ public extension String {
     
     /// Blending Softcopy Presentation State Storage SOP Class UID
     static let blendingSoftcopyPresentationStateStorage = "1.2.840.10008.5.1.4.1.1.11.4"
+
+    /// Waveform Presentation State Storage SOP Class UID
+    static let waveformPresentationStateStorage = "1.2.840.10008.5.1.4.1.1.9.100.1"
+
+    /// Waveform Acquisition Presentation State Storage SOP Class UID
+    static let waveformAcquisitionPresentationStateStorage = "1.2.840.10008.5.1.4.1.1.9.100.2"
 }

@@ -48,13 +48,46 @@ struct RLEEncoderTests {
         #expect(RLECodec.supportedEncodingTransferSyntaxes == ["1.2.840.10008.1.2.5"])
     }
 
-    @Test("RLE codec canEncode accepts 8/16-bit gray and RGB, rejects 32-bit")
+    @Test("RLE codec canEncode accepts 1/8/16/32-bit layouts within 1...15 segments")
     func testCanEncode() {
         let codec = RLECodec()
+        let desc1Cap = PixelDataDescriptor(
+            rows: 8, columns: 8, numberOfFrames: 1,
+            bitsAllocated: 1, bitsStored: 1, highBit: 0,
+            isSigned: false, samplesPerPixel: 1,
+            photometricInterpretation: .monochrome2, planarConfiguration: 0
+        )
+        #expect(codec.canEncode(with: .lossless, descriptor: desc1Cap))
         #expect(codec.canEncode(with: .lossless, descriptor: descriptor(rows: 8, columns: 8, bitsAllocated: 8)))
         #expect(codec.canEncode(with: .lossless, descriptor: descriptor(rows: 8, columns: 8, bitsAllocated: 16)))
         #expect(codec.canEncode(with: .lossless, descriptor: descriptor(rows: 8, columns: 8, bitsAllocated: 8, samplesPerPixel: 3, photometric: .rgb)))
-        #expect(!codec.canEncode(with: .lossless, descriptor: descriptor(rows: 8, columns: 8, bitsAllocated: 32)))
+        #expect(codec.canEncode(with: .lossless, descriptor: descriptor(rows: 8, columns: 8, bitsAllocated: 32)))
+        #expect(!codec.canEncode(with: .lossless, descriptor: descriptor(rows: 8, columns: 8, bitsAllocated: 64)))
+    }
+
+    @Test("Round-trips 1-bit packed segmentation frame and 32-bit grayscale losslessly")
+    func testRoundTrip1BitAnd32Bit() throws {
+        let codec = RLECodec()
+
+        // 1-bit packed binary SEG (non-multiple-of-8 width exercises byte-packed stride)
+        let desc1 = PixelDataDescriptor(
+            rows: 7, columns: 13, numberOfFrames: 1,
+            bitsAllocated: 1, bitsStored: 1, highBit: 0,
+            isSigned: false, samplesPerPixel: 1,
+            photometricInterpretation: .monochrome2, planarConfiguration: 0
+        )
+        let packedLen = (7 * 13 + 7) / 8
+        let orig1 = Data((0..<packedLen).map { UInt8(($0 * 37) & 0xFF) })
+        let enc1 = try codec.encodeFrame(orig1, descriptor: desc1, frameIndex: 0, configuration: .lossless)
+        let dec1 = try codec.decodeFrame(enc1, descriptor: desc1, frameIndex: 0)
+        #expect(dec1 == orig1)
+
+        // 32-bit monochrome (4 byte-plane segments, e.g. RTDOSE)
+        let desc32 = descriptor(rows: 8, columns: 8, bitsAllocated: 32)
+        let orig32 = patternedData(8 * 8 * 4)
+        let enc32 = try codec.encodeFrame(orig32, descriptor: desc32, frameIndex: 0, configuration: .lossless)
+        let dec32 = try codec.decodeFrame(enc32, descriptor: desc32, frameIndex: 0)
+        #expect(dec32 == orig32)
     }
 
     @Test("RLE registered as an encoder in the shared CodecRegistry")

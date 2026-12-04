@@ -880,7 +880,8 @@ public enum DICOMStorageService {
                 priority: configuration.priority,
                 dataSetData: dataSetData,
                 moveOriginatorAETitle: configuration.moveOriginatorAETitle,
-                moveOriginatorMessageID: configuration.moveOriginatorMessageID
+                moveOriginatorMessageID: configuration.moveOriginatorMessageID,
+                timeout: configuration.timeout
             )
 
             try await association.release()
@@ -979,7 +980,8 @@ public enum DICOMStorageService {
         priority: DIMSEPriority,
         dataSetData: Data,
         moveOriginatorAETitle: String? = nil,
-        moveOriginatorMessageID: UInt16? = nil
+        moveOriginatorMessageID: UInt16? = nil,
+        timeout: TimeInterval = 60
     ) async throws -> CStoreResponse {
         // Create C-STORE request
         let request = cStoreRequest(
@@ -1008,10 +1010,14 @@ public enum DICOMStorageService {
         }
         
         // Receive response
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
         while true {
-            let responsePDU = try await association.receive()
+            try Task.checkCancellation()
+            let responsePDU = try await association.receive(timeout: timeout)
             
             if let message = try assembler.addPDVs(from: responsePDU) {
                 guard let storeResponse = message.asCStoreResponse() else {
@@ -1086,6 +1092,213 @@ public enum DICOMStorageService {
             configuration: storageConfiguration,
             batchConfiguration: batchConfiguration
         )
+    }
+
+    /// Lazy item descriptor for streaming multi-object C-STORE over reused associations
+    /// without pre-loading all raw DICOM pixel buffers into memory at once.
+    public struct StorageBatchItem: Sendable {
+        public let sopClassUID: String
+        public let sopInstanceUID: String
+        public let transferSyntaxUID: String
+        public let loadDataSet: @Sendable () async throws -> Data
+
+        public init(
+            sopClassUID: String,
+            sopInstanceUID: String,
+            transferSyntaxUID: String,
+            loadDataSet: @escaping @Sendable () async throws -> Data
+        ) {
+            self.sopClassUID = sopClassUID
+            self.sopInstanceUID = sopInstanceUID
+            self.transferSyntaxUID = transferSyntaxUID
+            self.loadDataSet = loadDataSet
+        }
+    }
+
+    /// Streams multiple DICOM instances as-is over reused association(s) grouped into chunks of
+    /// at most `maxContextsPerAssociation` unique `(SOPClassUID, TransferSyntaxUID)` pairs.
+    ///
+    /// Each item's dataset bytes are loaded lazily immediately before sending and released as soon
+    /// as the `C-STORE-RSP` arrives, keeping peak memory bounded to a single object.
+    public static func storeStream(
+        items: [StorageBatchItem],
+        to host: String,
+        port: UInt16 = dicomDefaultPort,
+        configuration: StorageConfiguration,
+        maxContextsPerAssociation: Int = 32,
+        perMessageTimeout: TimeInterval? = nil,
+        onItemResult: (@Sendable (_ index: Int, _ result: Result<StoreResult, Error>) async throws -> Void)? = nil
+    ) async throws -> [Result<StoreResult, Error>] {
+        guard !items.isEmpty else { return [] }
+
+        struct PairKey: Hashable {
+            let sopClassUID: String
+            let transferSyntaxUID: String
+        }
+
+        var pairOrder: [PairKey] = []
+        var pairSeen = Set<PairKey>()
+        let indexed: [(index: Int, item: StorageBatchItem, pair: PairKey)] = items.enumerated().map { idx, item in
+            let pair = PairKey(sopClassUID: item.sopClassUID, transferSyntaxUID: item.transferSyntaxUID)
+            if pairSeen.insert(pair).inserted {
+                pairOrder.append(pair)
+            }
+            return (idx, item, pair)
+        }
+
+        let chunkLimit = max(1, min(127, maxContextsPerAssociation))
+        var pairChunks: [[PairKey]] = []
+        var cursor = 0
+        while cursor < pairOrder.count {
+            let end = min(pairOrder.count, cursor + chunkLimit)
+            pairChunks.append(Array(pairOrder[cursor..<end]))
+            cursor = end
+        }
+
+        var outcomes = Array<Result<StoreResult, Error>?>(repeating: nil, count: items.count)
+        let msgTimeout = perMessageTimeout ?? max(configuration.timeout * 2, 30)
+
+        for chunk in pairChunks {
+            try Task.checkCancellation()
+            let chunkSet = Set(chunk)
+            let chunkEntries = indexed.filter { chunkSet.contains($0.pair) }
+            guard !chunkEntries.isEmpty else { continue }
+
+            var proposals: [PresentationContext] = []
+            var pairToPCID: [PairKey: UInt8] = [:]
+            var nextPCID = 1
+            for pair in chunk {
+                let pcID = UInt8(nextPCID)
+                proposals.append(try PresentationContext(
+                    id: pcID,
+                    abstractSyntax: pair.sopClassUID,
+                    transferSyntaxes: [pair.transferSyntaxUID]
+                ))
+                pairToPCID[pair] = pcID
+                nextPCID += 2
+            }
+
+            let associationConfig = configuration.associationConfiguration(host: host, port: port)
+            let association = Association(configuration: associationConfig)
+
+            do {
+                let negotiated: NegotiatedAssociation
+                do {
+                    negotiated = try await association.request(presentationContexts: proposals)
+                } catch DICOMNetworkError.noPresentationContextAccepted {
+                    try? await association.abort()
+                    let err = DICOMNetworkError.noPresentationContextAccepted
+                    for entry in chunkEntries {
+                        let res: Result<StoreResult, Error> = .failure(err)
+                        outcomes[entry.index] = res
+                        try await onItemResult?(entry.index, res)
+                    }
+                    continue
+                }
+
+                let maxPDU = negotiated.maxPDUSize == 0
+                    ? configuration.maxPDUSize
+                    : min(configuration.maxPDUSize, negotiated.maxPDUSize)
+
+                var acceptedPCByPair: [PairKey: UInt8] = [:]
+                for pair in chunk {
+                    if let pcID = pairToPCID[pair],
+                       negotiated.acceptedTransferSyntax(forContextID: pcID) == pair.transferSyntaxUID {
+                        acceptedPCByPair[pair] = pcID
+                    }
+                }
+
+                let assembler = MessageAssembler(
+                    maxCommandBytes: associationConfig.maxCommandBytes,
+                    maxDataSetBytes: 0
+                )
+                let fragmenter = MessageFragmenter(maxPDUSize: maxPDU)
+                var messageID: UInt16 = 1
+
+                for entry in chunkEntries {
+                    try Task.checkCancellation()
+                    guard let pcID = acceptedPCByPair[entry.pair] else {
+                        let err = DICOMNetworkError.invalidState(
+                            "Destination AE '\(configuration.calledAETitle.value)' rejected transfer syntax \(entry.pair.transferSyntaxUID) for SOP Class \(entry.pair.sopClassUID)."
+                        )
+                        let res: Result<StoreResult, Error> = .failure(err)
+                        outcomes[entry.index] = res
+                        try await onItemResult?(entry.index, res)
+                        continue
+                    }
+
+                    let dataSet: Data
+                    do {
+                        dataSet = try await entry.item.loadDataSet()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        let res: Result<StoreResult, Error> = .failure(error)
+                        outcomes[entry.index] = res
+                        try await onItemResult?(entry.index, res)
+                        continue
+                    }
+
+                    let startTime = Date()
+                    let currentMsgID = messageID
+                    messageID = (messageID == UInt16.max) ? 1 : (messageID &+ 1)
+
+                    let request = cStoreRequest(
+                        messageID: currentMsgID,
+                        sopClassUID: entry.item.sopClassUID,
+                        sopInstanceUID: entry.item.sopInstanceUID,
+                        priority: configuration.priority,
+                        moveOriginatorAETitle: configuration.moveOriginatorAETitle,
+                        moveOriginatorMessageID: configuration.moveOriginatorMessageID,
+                        presentationContextID: pcID
+                    )
+                    for pdu in fragmenter.fragmentMessage(
+                        commandSet: request.commandSet,
+                        dataSet: dataSet,
+                        presentationContextID: pcID
+                    ) {
+                        for pdv in pdu.presentationDataValues {
+                            try Task.checkCancellation()
+                            try await association.send(pdv: pdv)
+                        }
+                    }
+
+                    var storeResponse: CStoreResponse?
+                    while storeResponse == nil {
+                        try Task.checkCancellation()
+                        let rspPDU = try await association.receive(timeout: msgTimeout)
+                        if let msg = try assembler.addPDVs(from: rspPDU) {
+                            guard let parsed = msg.asCStoreResponse() else {
+                                throw DICOMNetworkError.decodingFailed(
+                                    "Expected C-STORE-RSP, got \(msg.command?.description ?? "unknown")"
+                                )
+                            }
+                            storeResponse = parsed
+                        }
+                    }
+
+                    let rsp = storeResponse!
+                    let storeResult = StoreResult(
+                        success: rsp.status.isSuccessOrWarning,
+                        status: rsp.status,
+                        affectedSOPClassUID: rsp.affectedSOPClassUID,
+                        affectedSOPInstanceUID: rsp.affectedSOPInstanceUID,
+                        roundTripTime: Date().timeIntervalSince(startTime),
+                        remoteAETitle: configuration.calledAETitle.value
+                    )
+                    let res: Result<StoreResult, Error> = .success(storeResult)
+                    outcomes[entry.index] = res
+                    try await onItemResult?(entry.index, res)
+                }
+
+                try? await association.release()
+            } catch {
+                try? await association.abort()
+                throw error
+            }
+        }
+
+        return outcomes.map { $0 ?? .failure(DICOMNetworkError.invalidState("Item was not processed")) }
     }
 
     /// Creates a cancellation-aware batch producer.
@@ -1323,7 +1536,8 @@ public enum DICOMStorageService {
                             dataSetData: fileInfo.dataSetData,
                             messageID: messageID,
                             moveOriginatorAETitle: configuration.moveOriginatorAETitle,
-                            moveOriginatorMessageID: configuration.moveOriginatorMessageID
+                            moveOriginatorMessageID: configuration.moveOriginatorMessageID,
+                            timeout: configuration.timeout
                         )
                     
                         let roundTripTime = Date().timeIntervalSince(fileStartTime)
@@ -1366,6 +1580,8 @@ public enum DICOMStorageService {
                             break
                         }
                     
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
                         let roundTripTime = Date().timeIntervalSince(fileStartTime)
                         let fileResult = FileStoreResult(
@@ -1471,7 +1687,8 @@ public enum DICOMStorageService {
         dataSetData: Data,
         messageID: UInt16,
         moveOriginatorAETitle: String? = nil,
-        moveOriginatorMessageID: UInt16? = nil
+        moveOriginatorMessageID: UInt16? = nil,
+        timeout: TimeInterval = 60
     ) async throws -> CStoreResponse {
         // Create C-STORE request
         let request = cStoreRequest(
@@ -1500,10 +1717,14 @@ public enum DICOMStorageService {
         }
         
         // Receive response
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
         while true {
-            let responsePDU = try await association.receive()
+            try Task.checkCancellation()
+            let responsePDU = try await association.receive(timeout: timeout)
             
             if let message = try assembler.addPDVs(from: responsePDU) {
                 guard let storeResponse = message.asCStoreResponse() else {

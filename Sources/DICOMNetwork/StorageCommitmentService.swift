@@ -243,6 +243,9 @@ public struct CommitmentResult: Sendable, Hashable {
     
     /// The remote AE title that sent the result
     public let remoteAETitle: String
+
+    /// Optional Retrieve AE Title (0008,0054) reported by the SCP
+    public let retrieveAETitle: String?
     
     /// Whether all instances were successfully committed
     public var isSuccess: Bool {
@@ -277,13 +280,15 @@ public struct CommitmentResult: Sendable, Hashable {
         committedReferences: [SOPReference],
         failedReferences: [FailedSOPReference],
         timestamp: Date = Date(),
-        remoteAETitle: String
+        remoteAETitle: String,
+        retrieveAETitle: String? = nil
     ) {
         self.transactionUID = transactionUID
         self.committedReferences = committedReferences
         self.failedReferences = failedReferences
         self.timestamp = timestamp
         self.remoteAETitle = remoteAETitle
+        self.retrieveAETitle = retrieveAETitle
     }
 }
 
@@ -318,6 +323,11 @@ public struct StorageCommitmentConfiguration: Sendable, Hashable {
     
     /// User identity for authentication (optional)
     public let userIdentity: UserIdentity?
+
+#if canImport(Network)
+    /// Complete TLS transport policy, or `nil` for plain TCP
+    public let tlsConfiguration: TLSConfiguration?
+#endif
     
     /// Retry policy for commitment requests
     ///
@@ -377,10 +387,42 @@ public struct StorageCommitmentConfiguration: Sendable, Hashable {
         self.implementationClassUID = implementationClassUID
         self.implementationVersionName = implementationVersionName
         self.userIdentity = userIdentity
+#if canImport(Network)
+        self.tlsConfiguration = nil
+#endif
         self.retryPolicy = retryPolicy
         self.allowSameAssociationEventReport = allowSameAssociationEventReport
         self.sameAssociationEventReportTimeout = sameAssociationEventReportTimeout
     }
+
+#if canImport(Network)
+    /// Creates a storage commitment configuration with an explicit TLS transport policy.
+    public init(
+        callingAETitle: AETitle,
+        calledAETitle: AETitle,
+        timeout: TimeInterval = 60,
+        maxPDUSize: UInt32 = defaultMaxPDUSize,
+        implementationClassUID: String = defaultImplementationClassUID,
+        implementationVersionName: String? = defaultImplementationVersionName,
+        tlsConfiguration: TLSConfiguration?,
+        userIdentity: UserIdentity? = nil,
+        retryPolicy: RetryPolicy = .default,
+        allowSameAssociationEventReport: Bool = true,
+        sameAssociationEventReportTimeout: TimeInterval = 30
+    ) {
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
+        self.timeout = timeout
+        self.maxPDUSize = maxPDUSize
+        self.implementationClassUID = implementationClassUID
+        self.implementationVersionName = implementationVersionName
+        self.tlsConfiguration = tlsConfiguration
+        self.userIdentity = userIdentity
+        self.retryPolicy = retryPolicy
+        self.allowSameAssociationEventReport = allowSameAssociationEventReport
+        self.sameAssociationEventReportTimeout = sameAssociationEventReportTimeout
+    }
+#endif
 }
 
 // MARK: - Commitment Notification Listener Configuration
@@ -412,6 +454,11 @@ public struct CommitmentNotificationListenerConfiguration: Sendable, Hashable {
     /// Calling AE Title whitelist
     /// If nil, all calling AE titles are accepted
     public let callingAEWhitelist: Set<String>?
+
+#if canImport(Network)
+    /// Optional server TLS configuration for incoming N-EVENT-REPORT connections
+    public let tlsConfiguration: TLSConfiguration?
+#endif
     
     /// Default Implementation Class UID for DICOMKit Commitment Listener
     public static let defaultImplementationClassUID = DICOMNetworkImplementation.classUID
@@ -445,7 +492,33 @@ public struct CommitmentNotificationListenerConfiguration: Sendable, Hashable {
         self.implementationVersionName = implementationVersionName
         self.maxConcurrentAssociations = max(1, maxConcurrentAssociations)
         self.callingAEWhitelist = callingAEWhitelist
+#if canImport(Network)
+        self.tlsConfiguration = nil
+#endif
     }
+
+#if canImport(Network)
+    /// Creates a commitment notification listener configuration with an explicit TLS transport policy.
+    public init(
+        aeTitle: AETitle,
+        port: UInt16 = 11113,
+        maxPDUSize: UInt32 = defaultMaxPDUSize,
+        implementationClassUID: String = defaultImplementationClassUID,
+        implementationVersionName: String? = defaultImplementationVersionName,
+        maxConcurrentAssociations: Int = 5,
+        callingAEWhitelist: Set<String>? = nil,
+        tlsConfiguration: TLSConfiguration?
+    ) {
+        self.aeTitle = aeTitle
+        self.port = port
+        self.maxPDUSize = maxPDUSize
+        self.implementationClassUID = implementationClassUID
+        self.implementationVersionName = implementationVersionName
+        self.maxConcurrentAssociations = max(1, maxConcurrentAssociations)
+        self.callingAEWhitelist = callingAEWhitelist
+        self.tlsConfiguration = tlsConfiguration
+    }
+#endif
     
     /// Checks if a calling AE title is allowed
     ///
@@ -542,6 +615,7 @@ public enum StorageCommitmentService {
     /// Reference: PS3.4 Section J.3.1 - N-ACTION Service
     public static func requestCommitment(
         for references: [SOPReference],
+        transactionUID: String? = nil,
         host: String,
         port: UInt16 = dicomDefaultPort,
         configuration: StorageCommitmentConfiguration
@@ -557,6 +631,7 @@ public enum StorageCommitmentService {
         return try await executor.execute {
             try await performCommitmentRequest(
                 references: references,
+                transactionUID: transactionUID,
                 host: host,
                 port: port,
                 configuration: configuration
@@ -569,12 +644,15 @@ public enum StorageCommitmentService {
     /// This is separated from `requestCommitment` to allow retry wrapping.
     private static func performCommitmentRequest(
         references: [SOPReference],
+        transactionUID providedTransactionUID: String?,
         host: String,
         port: UInt16,
         configuration: StorageCommitmentConfiguration
     ) async throws -> CommitmentRequest {
-        // Generate a unique Transaction UID
-        let transactionUID = UIDGenerator.generateUID().value
+        // Generate or adopt the caller's Transaction UID
+        let transactionUID = (providedTransactionUID?.isEmpty == false)
+            ? providedTransactionUID!
+            : UIDGenerator.generateUID().value
         
         // Create association configuration
         let associationConfig = AssociationConfiguration(
@@ -586,6 +664,7 @@ public enum StorageCommitmentService {
             implementationClassUID: configuration.implementationClassUID,
             implementationVersionName: configuration.implementationVersionName,
             timeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
             userIdentity: configuration.userIdentity
         )
         
@@ -634,7 +713,8 @@ public enum StorageCommitmentService {
                 transferSyntaxUID: transferSyntaxUID,
                 transactionUID: transactionUID,
                 references: references,
-                remoteAETitle: configuration.calledAETitle.value
+                remoteAETitle: configuration.calledAETitle.value,
+                timeout: configuration.timeout
             )
 
             // Check response status
@@ -647,7 +727,7 @@ public enum StorageCommitmentService {
             // granted us the SCP role; otherwise it will open its own association
             // to our notification listener.
             var result = exchange.earlyResult
-            if result == nil && mayReceiveOnSameAssociation {
+            if result == nil && mayReceiveOnSameAssociation && configuration.sameAssociationEventReportTimeout > 0 {
                 result = try await awaitSameAssociationEventReport(
                     association: association,
                     maxPDUSize: negotiated.maxPDUSize,
@@ -797,11 +877,16 @@ public enum StorageCommitmentService {
             }
         }
         
+        let retrieveAE = Codec.extractUIValue(
+            from: dataSet, tag: Tag(group: 0x0008, element: 0x0054), explicit: explicit
+        )?.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\0"))
+        
         return CommitmentResult(
             transactionUID: transactionUID,
             committedReferences: committedReferences,
             failedReferences: failedReferences,
-            remoteAETitle: remoteAETitle
+            remoteAETitle: remoteAETitle,
+            retrieveAETitle: (retrieveAE?.isEmpty == false) ? retrieveAE : nil
         )
     }
     
@@ -970,7 +1055,8 @@ public enum StorageCommitmentService {
         transferSyntaxUID: String,
         transactionUID: String,
         references: [SOPReference],
-        remoteAETitle: String
+        remoteAETitle: String,
+        timeout: TimeInterval = 60
     ) async throws -> NActionExchange {
         // Build the action data set in the negotiated transfer syntax
         let actionDataSet = buildCommitmentRequestDataSet(
@@ -1005,36 +1091,41 @@ public enum StorageCommitmentService {
         }
         
         // Receive response
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         var earlyResult: CommitmentResult? = nil
         
         while true {
-            let responsePDU = try await association.receive()
+            try Task.checkCancellation()
+            let responsePDU = try await association.receive(timeout: timeout)
             
-            guard let message = try assembler.addPDVs(from: responsePDU) else { continue }
-            
-            switch message.command {
-            case .nActionResponse:
-                return NActionExchange(
-                    response: NActionResponse(commandSet: message.commandSet, presentationContextID: presentationContextID),
-                    earlyResult: earlyResult
-                )
-            case .nEventReportRequest:
-                // The SCP may report the result before answering the N-ACTION
-                let result = try await answerSameAssociationEventReport(
-                    message,
-                    association: association,
-                    maxPDUSize: maxPDUSize,
-                    transferSyntaxUID: transferSyntaxUID,
-                    remoteAETitle: remoteAETitle
-                )
-                if let result, result.transactionUID == transactionUID {
-                    earlyResult = result
+            let messages = try assembler.addAllPDVs(from: responsePDU)
+            for message in messages {
+                switch message.command {
+                case .nActionResponse:
+                    return NActionExchange(
+                        response: NActionResponse(commandSet: message.commandSet, presentationContextID: presentationContextID),
+                        earlyResult: earlyResult
+                    )
+                case .nEventReportRequest:
+                    // The SCP may report the result before answering the N-ACTION
+                    let result = try await answerSameAssociationEventReport(
+                        message,
+                        association: association,
+                        maxPDUSize: maxPDUSize,
+                        transferSyntaxUID: transferSyntaxUID,
+                        remoteAETitle: remoteAETitle
+                    )
+                    if let result, result.transactionUID == transactionUID {
+                        earlyResult = result
+                    }
+                default:
+                    throw DICOMNetworkError.decodingFailed(
+                        "Expected N-ACTION-RSP, got \(message.command?.description ?? "unknown")"
+                    )
                 }
-            default:
-                throw DICOMNetworkError.decodingFailed(
-                    "Expected N-ACTION-RSP, got \(message.command?.description ?? "unknown")"
-                )
             }
         }
     }
@@ -1061,26 +1152,31 @@ public enum StorageCommitmentService {
         remoteAETitle: String,
         timeout: TimeInterval
     ) async throws -> CommitmentResult? {
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
         return await withThrowingTaskGroup(of: SameAssociationWaitOutcome.self) { group in
             group.addTask {
                 while true {
                     let pdu = try await association.receive()
-                    guard let message = try assembler.addPDVs(from: pdu) else { continue }
-                    guard message.command == .nEventReportRequest else { continue }
-                    
-                    let result = try await answerSameAssociationEventReport(
-                        message,
-                        association: association,
-                        maxPDUSize: maxPDUSize,
-                        transferSyntaxUID: transferSyntaxUID,
-                        remoteAETitle: remoteAETitle
-                    )
-                    if let result, result.transactionUID != transactionUID {
-                        continue // A result for another transaction; keep waiting
+                    let messages = try assembler.addAllPDVs(from: pdu)
+                    for message in messages {
+                        guard message.command == .nEventReportRequest else { continue }
+                        
+                        let result = try await answerSameAssociationEventReport(
+                            message,
+                            association: association,
+                            maxPDUSize: maxPDUSize,
+                            transferSyntaxUID: transferSyntaxUID,
+                            remoteAETitle: remoteAETitle
+                        )
+                        if let result, result.transactionUID != transactionUID {
+                            continue // A result for another transaction; keep waiting
+                        }
+                        return .received(result)
                     }
-                    return .received(result)
                 }
             }
             group.addTask {
@@ -1480,7 +1576,8 @@ public actor CommitmentNotificationListener {
         
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
-        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        let tlsOptions = try configuration.tlsConfiguration?.makeNWProtocolTLSOptions()
+        let parameters = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = nil
         
@@ -1512,19 +1609,29 @@ public actor CommitmentNotificationListener {
         guard isRunning else { return }
         
         if let listener = listener {
+            let stopResumed = ListenerResumeFlag()
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                if case .cancelled = listener.state {
-                    // Already cancelled — no further state callbacks will fire.
-                    continuation.resume()
-                    return
-                }
                 listener.stateUpdateHandler = { state in
                     if case .cancelled = state {
+                        guard stopResumed.trySet() else { return }
                         listener.stateUpdateHandler = nil
                         continuation.resume()
                     }
                 }
+                if case .cancelled = listener.state {
+                    if stopResumed.trySet() {
+                        listener.stateUpdateHandler = nil
+                        continuation.resume()
+                    }
+                    return
+                }
                 listener.cancel()
+                if case .cancelled = listener.state {
+                    if stopResumed.trySet() {
+                        listener.stateUpdateHandler = nil
+                        continuation.resume()
+                    }
+                }
             }
         }
         listener = nil
@@ -1560,6 +1667,7 @@ public actor CommitmentNotificationListener {
     /// - Returns: The commitment result
     /// - Throws: `DICOMNetworkError.timeout` if the timeout expires
     public func waitForResult(transactionUID: String, timeout: Duration) async throws -> CommitmentResult {
+        try Task.checkCancellation()
         // Check if result is already available
         if let result = pendingResults.removeValue(forKey: transactionUID) {
             return result
@@ -1568,7 +1676,7 @@ public actor CommitmentNotificationListener {
         // The continuation is registered synchronously while still on the
         // actor, so it is guaranteed to be in `pendingWaiters` before either
         // the timeout task or an incoming result can try to resume it.
-        // Exactly one of receiveResult / timeoutWaiter / stop resumes it.
+        // Exactly one of receiveResult / timeoutWaiter / cancelWaiter / stop resumes it.
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
@@ -1576,12 +1684,28 @@ public actor CommitmentNotificationListener {
         }
         defer { timeoutTask.cancel() }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingWaiters[transactionUID] = continuation
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    pendingWaiters[transactionUID] = continuation
+                }
+            }
+        } onCancel: {
+            timeoutTask.cancel()
+            Task { await self.cancelWaiter(transactionUID: transactionUID) }
         }
     }
 
     // MARK: - Internal Methods
+
+    /// Fails a pending waiter with `CancellationError` if it is still waiting
+    private func cancelWaiter(transactionUID: String) {
+        if let continuation = pendingWaiters.removeValue(forKey: transactionUID) {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
 
     /// Fails a pending waiter with `.timeout` if it is still waiting
     private func timeoutWaiter(transactionUID: String) {
@@ -1698,12 +1822,8 @@ actor CommitmentListenerAssociation {
     }
     
     func start() async {
-        connection.start(queue: .global(qos: .userInitiated))
-        
-        // Wait for connection to be ready. Guard the resume so a terminal
-        // transition right after `.ready` cannot resume the continuation twice
-        // (a trap that surfaced once the loopback tests got past association
-        // establishment, see D13).
+        // Install stateUpdateHandler BEFORE starting the connection so an immediate
+        // loopback `.ready` transition can never be missed and hang the continuation.
         let resumed = ListenerResumeFlag()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             connection.stateUpdateHandler = { state in
@@ -1715,6 +1835,7 @@ actor CommitmentListenerAssociation {
                     break
                 }
             }
+            connection.start(queue: .global(qos: .userInitiated))
         }
         connection.stateUpdateHandler = nil
         

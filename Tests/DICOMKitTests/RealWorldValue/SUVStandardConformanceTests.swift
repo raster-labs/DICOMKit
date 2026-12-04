@@ -119,15 +119,21 @@ final class SUVStandardConformanceTests: XCTestCase {
     }
 
     func test_leanBodyMass_Janmahasatian() {
-        // CID 85 note: males 9.27E3 * weight / (6.68E3 + 216 * weight / (height^2)); females … (8.78E3 + 244 …)
+        // Janmahasatian et al. (2005) / PS3.16 CID 85 / CP-1850: BMI = weight_kg / height_m^2
+        // males: 9.27E3 * weight / (6.68E3 + 216 * weight / height_m^2)
+        // females: 9.27E3 * weight / (8.78E3 + 244 * weight / height_m^2)
+        let expectedMaleLBM = 9.27e3 * 80.0 / (6.68e3 + 216.0 * 80.0 / (1.80 * 1.80))
+        let expectedFemaleLBM = 9.27e3 * 60.0 / (8.78e3 + 244.0 * 60.0 / (1.65 * 1.65))
         XCTAssertEqual(SUVCalculator.leanBodyMassJanmahasatian(weight: 80, height: 1.80, sex: .male)!,
-                       9.27e3 * 80 / (6.68e3 + 216 * 80 / (180.0 * 180.0)), accuracy: 1e-9)
+                       expectedMaleLBM, accuracy: 1e-9)
+        XCTAssertLessThan(expectedMaleLBM, 80.0)
         XCTAssertEqual(SUVCalculator.leanBodyMassJanmahasatian(weight: 60, height: 1.65, sex: .female)!,
-                       9.27e3 * 60 / (8.78e3 + 244 * 60 / (165.0 * 165.0)), accuracy: 1e-9)
+                       expectedFemaleLBM, accuracy: 1e-9)
+        XCTAssertLessThan(expectedFemaleLBM, 60.0)
+        XCTAssertNil(SUVCalculator.leanBodyMassJanmahasatian(weight: 80, height: 0, sex: .male))
         let calc = calculator(decay: .admin, elapsed: 0, weight: 80, height: 1.80, sex: .male)
-        let lbm = 9.27e3 * 80 / (6.68e3 + 216 * 80 / (180.0 * 180.0))
         XCTAssertEqual(calc.suvLeanBodyMassJanmahasatian(activityConcentration: 5000)!,
-                       5000 / (dose / (lbm * 1000)), accuracy: 1e-9)
+                       5000 / (dose / (expectedMaleLBM * 1000)), accuracy: 1e-9)
     }
 
     func test_bodySurfaceArea_DuBois() {

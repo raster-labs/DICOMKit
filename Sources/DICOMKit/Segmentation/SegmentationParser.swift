@@ -17,7 +17,7 @@ import DICOMCore
 ///
 /// Reference: PS3.3 A.51 - Segmentation IOD
 /// Reference: PS3.3 C.8.20 - Segmentation Modules
-public struct SegmentationParser {
+public struct SegmentationParser: Sendable {
     
     /// Parse Segmentation from a DICOM data set
     ///

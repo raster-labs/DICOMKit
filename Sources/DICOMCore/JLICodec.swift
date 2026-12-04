@@ -200,7 +200,10 @@ public struct JLICodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         switch decodingTransferSyntaxUID {
         case nil: self.syntaxRestriction = .any
         case TransferSyntax.jpegBaseline.uid: self.syntaxRestriction = .baseline
-        case TransferSyntax.jpegExtended.uid: self.syntaxRestriction = .extended
+        case TransferSyntax.jpegExtended.uid,
+             "1.2.840.10008.1.2.4.54",
+             "1.2.840.10008.1.2.4.55":
+            self.syntaxRestriction = .extended
         case TransferSyntax.jpegLossless.uid: self.syntaxRestriction = .lossless
         case TransferSyntax.jpegLosslessSV1.uid: self.syntaxRestriction = .losslessSV1
         default: self.syntaxRestriction = .unsupported
@@ -353,16 +356,29 @@ public struct JLICodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
     public func decodePixelFrame(_ frameData: Data, descriptor: PixelDataDescriptor,
                                  frameIndex: Int) throws -> DecodedPixelFrame {
         _ = try decodingLimits.validate(frameData, descriptor: descriptor, frameIndex: frameIndex)
-        let header = try JPEGFrameEnvelope.parse(frameData, jpegLS: false)
+        let workingFrameData: Data
+        let header: JPEGFrameEnvelope
+        do {
+            header = try JPEGFrameEnvelope.parse(frameData, jpegLS: false)
+            workingFrameData = frameData
+        } catch {
+            let normalizedLegacy = JPEGInterchangeFormat.normalizingLegacySOFSOSComponentIDs(frameData)
+            if normalizedLegacy != frameData {
+                header = try JPEGFrameEnvelope.parse(normalizedLegacy, jpegLS: false)
+                workingFrameData = normalizedLegacy
+            } else {
+                throw error
+            }
+        }
         let plan = try prepare(
-            encodedByteCount: frameData.count,
+            encodedByteCount: workingFrameData.count,
             header: header,
             descriptor: descriptor,
             frameIndex: frameIndex
         )
         let expectedBytes = plan.expectedBytes
         let lossless = header.process == 0xC3
-        let strippedData = JPEGInterchangeFormat.removingAncillaryMetadataSegments(frameData)
+        let strippedData = JPEGInterchangeFormat.removingAncillaryMetadataSegments(workingFrameData)
         let inputData = if let targetIDs = plan.normalizedComponentIDs {
             JPEGInterchangeFormat.normalizingThreeComponentIDs(strippedData, targetIDs: targetIDs)
         } else {
@@ -520,24 +536,42 @@ public struct JLICodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
             return .failure(DICOMManagedFailure(.invalidDescriptor, 200))
         }
         if syntaxRestriction != .any {
-            let expected: UInt8
+            let admitted: Bool
             switch syntaxRestriction {
-            case .baseline: expected = 0xC0
-            case .extended: expected = 0xC1
-            case .lossless, .losslessSV1: expected = 0xC3
-            case .any, .unsupported: return .failure(DICOMManagedFailure(.invalidDescriptor, 201))
+            case .baseline:
+                admitted = header.process == 0xC0 || (header.process == 0xC2 && header.precision == 8)
+            case .extended:
+                admitted = header.process == 0xC1 || header.process == 0xC2
+            case .lossless, .losslessSV1:
+                admitted = header.process == 0xC3
+            case .any, .unsupported:
+                return .failure(DICOMManagedFailure(.invalidDescriptor, 201))
             }
-            guard header.process == expected else {
+            guard admitted else {
                 return .failure(DICOMManagedFailure(.invalidDescriptor, 202))
             }
         }
         let lossless = header.process == 0xC3
+        let progressive = header.process == 0xC2
         if lossless {
             guard header.components.hasUnitSampling,
                   header.scanParameters.allSatisfy({ (1...7).contains($0.first) && $0.last == 0
                       && $0.approximation == 0
                       && (syntaxRestriction != .losslessSV1 || $0.first == 1) }) else {
                 return .failure(DICOMManagedFailure(.invalidDescriptor, 203))
+            }
+        } else if progressive {
+            let allowedPrecision = (syntaxRestriction == .baseline)
+                ? (header.precision == 8)
+                : (header.precision == 8 || header.precision == 12)
+            guard !descriptor.isSigned,
+                  allowedPrecision,
+                  header.hasValidProgressiveScans else {
+                return .failure(DICOMManagedFailure(.invalidDescriptor, 204))
+            }
+            if descriptor.samplesPerPixel == 3, let transform = header.adobeTransform,
+               transform != 0 && transform != 1 {
+                return .failure(DICOMManagedFailure(.invalidDescriptor, 205))
             }
         } else {
             guard !descriptor.isSigned,
@@ -730,10 +764,33 @@ public struct JLICodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
         case .failure(let failure): return .failure(failure)
         }
         return frameData.withBorrowedBytes { encoded -> DICOMManagedOutcome<ManagedDecodedPixelFrame> in
+            var normalizedLegacyData: Data?
             let header: JPEGFrameEnvelope
             switch JPEGFrameEnvelope.parseOutcome(encoded, jpegLS: false, cancellation: cancellation) {
-            case .success(let value): header = value
-            case .failure(let failure): return .failure(failure)
+            case .success(let value):
+                header = value
+            case .failure(let failure):
+                if failure.code == .malformed, failure.operand1 == 13,
+                   let base = encoded.baseAddress {
+                    let raw = Data(bytes: base, count: encoded.count)
+                    let fixed = JPEGInterchangeFormat.normalizingLegacySOFSOSComponentIDs(raw)
+                    if fixed != raw {
+                        let retryOutcome = fixed.withUnsafeBytes {
+                            JPEGFrameEnvelope.parseOutcome($0, jpegLS: false, cancellation: cancellation)
+                        }
+                        switch retryOutcome {
+                        case .success(let value):
+                            header = value
+                            normalizedLegacyData = fixed
+                        case .failure(let retryFailure):
+                            return .failure(retryFailure)
+                        }
+                    } else {
+                        return .failure(failure)
+                    }
+                } else {
+                    return .failure(failure)
+                }
             }
             let plan: DecodePlan
             switch prepareManagedOutcome(encodedByteCount: encoded.count, header: header,
@@ -770,7 +827,7 @@ public struct JLICodec: ImageCodec, ImageEncoder, DecodeBackendConfigurableCodec
                     staging.keepAlive()
                     return .failure(DICOMManagedFailure(.malformed, 10, domain: 0x0200))
                 }
-                let rawEncoded = Data(bytes: encodedBase, count: encoded.count)
+                let rawEncoded = normalizedLegacyData ?? Data(bytes: encodedBase, count: encoded.count)
                 let strippedData = JPEGInterchangeFormat.removingAncillaryMetadataSegments(rawEncoded)
                 let inputData = if let targetIDs = plan.normalizedComponentIDs {
                     JPEGInterchangeFormat.normalizingThreeComponentIDs(strippedData, targetIDs: targetIDs)

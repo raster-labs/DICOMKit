@@ -120,15 +120,25 @@ public struct GrayscalePresentationStateBuilder: Sendable {
         dataSet.setString(
             Self.contentLabel(from: state.presentationLabel),
             for: .contentLabel, vr: .CS)
-        if let label = state.presentationLabel {
-            dataSet.setString(label, for: .contentDescription, vr: .LO)
+        if let description = state.presentationDescription ?? state.presentationLabel {
+            dataSet.setString(description, for: .contentDescription, vr: .LO)
         }
-        if let creationDate = state.presentationCreationDate {
-            dataSet.setString(creationDate.dicomString, for: .presentationCreationDate, vr: .DA)
-        }
-        if let creationTime = state.presentationCreationTime {
-            dataSet.setString(creationTime.dicomString, for: .presentationCreationTime, vr: .TM)
-        }
+        let now = Date()
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+        let nowComponents = utcCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
+        let effectiveCreationDate = state.presentationCreationDate ?? DICOMDate(
+            year: nowComponents.year ?? 2026,
+            month: nowComponents.month ?? 1,
+            day: nowComponents.day ?? 1
+        )
+        let effectiveCreationTime = state.presentationCreationTime ?? DICOMTime(
+            hour: nowComponents.hour ?? 0,
+            minute: nowComponents.minute,
+            second: nowComponents.second
+        )
+        dataSet.setString(effectiveCreationDate.dicomString, for: .presentationCreationDate, vr: .DA)
+        dataSet.setString(effectiveCreationTime.dicomString, for: .presentationCreationTime, vr: .TM)
         // Content Creator's Name is Type 3 (PS3.3 2026a Table 10.9.3-1, included by Table 10-12);
         // written zero length when unknown, which PS3.5 2026a 7.4.5 permits for Type 3.
         dataSet.setString(state.presentationCreatorsName?.dicomString ?? "", for: .contentCreatorName, vr: .PN)
@@ -215,6 +225,9 @@ public struct GrayscalePresentationStateBuilder: Sendable {
                 tag: .presentationLUTSequence, items: [Self.lutItem(lut)])
         }
 
+        if patient.specificCharacterSet == nil {
+            dataSet.setUTF8SpecificCharacterSetIfNeeded()
+        }
         return dataSet
     }
 

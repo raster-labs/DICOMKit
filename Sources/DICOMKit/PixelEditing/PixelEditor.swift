@@ -49,6 +49,7 @@ struct PixelEditDescriptor {
     let highBit: Int
     let pixelRepresentation: Int
     let samplesPerPixel: Int
+    let planarConfiguration: Int
     let numberOfFrames: Int
 
     var bytesPerSample: Int { bitsAllocated / 8 }
@@ -165,7 +166,9 @@ public struct PixelEditor {
                 rows: d.rows, columns: d.columns,
                 bitsAllocated: d.bitsAllocated, bitsStored: d.bitsStored,
                 highBit: d.highBit, pixelRepresentation: d.isSigned ? 1 : 0,
-                samplesPerPixel: d.samplesPerPixel, numberOfFrames: d.numberOfFrames
+                samplesPerPixel: d.samplesPerPixel,
+                planarConfiguration: d.planarConfiguration,
+                numberOfFrames: d.numberOfFrames
             )
             pixelData = decoded.data
             // Native Pixel Data VR: OW for >8-bit samples, OB for 8-bit.
@@ -333,19 +336,31 @@ public struct PixelEditor {
         guard region.x < descriptor.columns, region.y < descriptor.rows else {
             throw PixelEditError.regionOutOfBounds
         }
+        guard pixelData.count >= descriptor.frameByteCount * descriptor.numberOfFrames else {
+            throw PixelEditError.pixelDataTruncated
+        }
 
         let startX = max(region.x, 0)
         let startY = max(region.y, 0)
+        let planePixels = descriptor.rows * descriptor.columns
 
-        // Mask the same region on every frame.
+        // Mask the same region on every frame (supports both interleaved planarConfiguration == 0
+        // and color-by-plane planarConfiguration == 1).
         for frame in 0..<descriptor.numberOfFrames {
             let frameBase = frame * descriptor.frameSampleCount
             for y in startY..<endY {
                 for x in startX..<endX {
                     let pixelOffset = y * descriptor.columns + x
-                    for s in 0..<descriptor.samplesPerPixel {
-                        let sampleIndex = frameBase + pixelOffset * descriptor.samplesPerPixel + s
-                        setPixelValue(in: &pixelData, at: sampleIndex, value: fillValue, descriptor: descriptor)
+                    if descriptor.samplesPerPixel > 1 && descriptor.planarConfiguration == 1 {
+                        for s in 0..<descriptor.samplesPerPixel {
+                            let sampleIndex = frameBase + s * planePixels + pixelOffset
+                            setPixelValue(in: &pixelData, at: sampleIndex, value: fillValue, descriptor: descriptor)
+                        }
+                    } else {
+                        for s in 0..<descriptor.samplesPerPixel {
+                            let sampleIndex = frameBase + pixelOffset * descriptor.samplesPerPixel + s
+                            setPixelValue(in: &pixelData, at: sampleIndex, value: fillValue, descriptor: descriptor)
+                        }
                     }
                 }
             }
@@ -365,6 +380,7 @@ public struct PixelEditor {
         }
         let endX = min(region.x + region.width, descriptor.columns)
         let endY = min(region.y + region.height, descriptor.rows)
+        let planePixels = descriptor.rows * descriptor.columns
         for frame in 0..<descriptor.numberOfFrames {
             let frameBase = frame * descriptor.frameSampleCount
             for y in region.y..<endY {
@@ -372,9 +388,16 @@ public struct PixelEditor {
                     let m = glyphMask[glyphMask.startIndex + (y - region.y) * region.width + (x - region.x)]
                     guard m > 127 else { continue }
                     let pixelOffset = y * descriptor.columns + x
-                    for s in 0..<descriptor.samplesPerPixel {
-                        let sampleIndex = frameBase + pixelOffset * descriptor.samplesPerPixel + s
-                        setPixelValue(in: &pixelData, at: sampleIndex, value: foregroundValue, descriptor: descriptor)
+                    if descriptor.samplesPerPixel > 1 && descriptor.planarConfiguration == 1 {
+                        for s in 0..<descriptor.samplesPerPixel {
+                            let sampleIndex = frameBase + s * planePixels + pixelOffset
+                            setPixelValue(in: &pixelData, at: sampleIndex, value: foregroundValue, descriptor: descriptor)
+                        }
+                    } else {
+                        for s in 0..<descriptor.samplesPerPixel {
+                            let sampleIndex = frameBase + pixelOffset * descriptor.samplesPerPixel + s
+                            setPixelValue(in: &pixelData, at: sampleIndex, value: foregroundValue, descriptor: descriptor)
+                        }
                     }
                 }
             }
@@ -399,19 +422,42 @@ public struct PixelEditor {
         var croppedData = Data(capacity: newWidth * newHeight * descriptor.bytesPerPixel * descriptor.numberOfFrames)
 
         // Crop the same region out of every frame and concatenate.
-        for frame in 0..<descriptor.numberOfFrames {
-            let frameBase = frame * frameByteCount
-            for y in startY..<endY {
-                let srcRowStart = frameBase + (y * descriptor.columns + startX) * descriptor.bytesPerPixel
-                let srcRowEnd = srcRowStart + newWidth * descriptor.bytesPerPixel
+        if descriptor.samplesPerPixel > 1 && descriptor.planarConfiguration == 1 {
+            // Color-by-plane layout: each sample plane occupies rows * columns * bytesPerSample bytes.
+            let planeBytes = descriptor.rows * descriptor.columns * descriptor.bytesPerSample
+            for frame in 0..<descriptor.numberOfFrames {
+                let frameBase = frame * frameByteCount
+                for sample in 0..<descriptor.samplesPerPixel {
+                    let planeBase = frameBase + sample * planeBytes
+                    for y in startY..<endY {
+                        let srcRowStart = planeBase + (y * descriptor.columns + startX) * descriptor.bytesPerSample
+                        let srcRowEnd = srcRowStart + newWidth * descriptor.bytesPerSample
 
-                guard srcRowEnd <= pixelData.count else {
-                    throw PixelEditError.pixelDataTruncated
+                        guard srcRowEnd <= pixelData.count else {
+                            throw PixelEditError.pixelDataTruncated
+                        }
+
+                        let lower = pixelData.index(pixelData.startIndex, offsetBy: srcRowStart)
+                        let upper = pixelData.index(pixelData.startIndex, offsetBy: srcRowEnd)
+                        croppedData.append(pixelData[lower..<upper])
+                    }
                 }
+            }
+        } else {
+            for frame in 0..<descriptor.numberOfFrames {
+                let frameBase = frame * frameByteCount
+                for y in startY..<endY {
+                    let srcRowStart = frameBase + (y * descriptor.columns + startX) * descriptor.bytesPerPixel
+                    let srcRowEnd = srcRowStart + newWidth * descriptor.bytesPerPixel
 
-                let lower = pixelData.index(pixelData.startIndex, offsetBy: srcRowStart)
-                let upper = pixelData.index(pixelData.startIndex, offsetBy: srcRowEnd)
-                croppedData.append(pixelData[lower..<upper])
+                    guard srcRowEnd <= pixelData.count else {
+                        throw PixelEditError.pixelDataTruncated
+                    }
+
+                    let lower = pixelData.index(pixelData.startIndex, offsetBy: srcRowStart)
+                    let upper = pixelData.index(pixelData.startIndex, offsetBy: srcRowEnd)
+                    croppedData.append(pixelData[lower..<upper])
+                }
             }
         }
 
@@ -527,6 +573,7 @@ public struct PixelEditor {
         let highBit = dataSet.uint16(for: .highBit) ?? (bitsStored - 1)
         let pixelRep = dataSet.uint16(for: .pixelRepresentation) ?? 0
         let samplesPerPixel = dataSet.uint16(for: .samplesPerPixel) ?? 1
+        let planarConfiguration = dataSet.uint16(for: .planarConfiguration) ?? 0
         let numberOfFrames = max(1, dataSet.numberOfFrames ?? 1)
 
         return PixelEditDescriptor(
@@ -537,6 +584,7 @@ public struct PixelEditor {
             highBit: Int(highBit),
             pixelRepresentation: Int(pixelRep),
             samplesPerPixel: Int(samplesPerPixel),
+            planarConfiguration: Int(planarConfiguration),
             numberOfFrames: numberOfFrames
         )
     }
@@ -565,6 +613,7 @@ public struct PixelEditor {
             highBit: base.highBit,
             pixelRepresentation: base.pixelRepresentation,
             samplesPerPixel: base.samplesPerPixel,
+            planarConfiguration: base.planarConfiguration,
             numberOfFrames: base.numberOfFrames
         )
     }

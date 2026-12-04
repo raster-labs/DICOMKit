@@ -20,13 +20,18 @@ public struct PixelDecodeLimits: Sendable {
         self.maximumPixels = maximumPixels
     }
 
-    func validate(_ data: Data, descriptor d: PixelDataDescriptor, frameIndex: Int) throws -> Int {
-        try validate(encodedByteCount: data.count, descriptor: d, frameIndex: frameIndex)
+    func validate(_ data: Data, descriptor d: PixelDataDescriptor, frameIndex: Int,
+                  allowOneBit: Bool = false, allow32Bit: Bool = false) throws -> Int {
+        try validate(encodedByteCount: data.count, descriptor: d, frameIndex: frameIndex,
+                     allowOneBit: allowOneBit, allow32Bit: allow32Bit)
     }
 
-    func validate(encodedByteCount: Int, descriptor d: PixelDataDescriptor, frameIndex: Int) throws -> Int {
-        do { return try validateManaged(encodedByteCount: encodedByteCount, descriptor: d, frameIndex: frameIndex) }
-        catch {
+    func validate(encodedByteCount: Int, descriptor d: PixelDataDescriptor, frameIndex: Int,
+                  allowOneBit: Bool = false, allow32Bit: Bool = false) throws -> Int {
+        do {
+            return try validateManaged(encodedByteCount: encodedByteCount, descriptor: d, frameIndex: frameIndex,
+                                       allowOneBit: allowOneBit, allow32Bit: allow32Bit)
+        } catch {
             switch error.operand1 {
             case 0: throw DICOMError.limitExceeded("Compressed frame exceeds encoded byte budget or is empty")
             case 1: throw DICOMError.parsingFailed("Invalid compressed frame descriptor or frame index")
@@ -37,28 +42,49 @@ public struct PixelDecodeLimits: Sendable {
 
     /// Validate per-frame resource bounds before sample decoding, throwing `DICOMManagedFailure` on refusal.
     public func validateManaged(encodedByteCount: Int, descriptor d: PixelDataDescriptor,
-                         frameIndex: Int) throws(DICOMManagedFailure) -> Int {
-        try validateManagedOutcome(encodedByteCount: encodedByteCount, descriptor: d, frameIndex: frameIndex).get()
+                         frameIndex: Int, allowOneBit: Bool = false, allow32Bit: Bool = false) throws(DICOMManagedFailure) -> Int {
+        try validateManagedOutcome(encodedByteCount: encodedByteCount, descriptor: d, frameIndex: frameIndex,
+                                   allowOneBit: allowOneBit, allow32Bit: allow32Bit).get()
     }
 
     /// Validate per-frame resource bounds before sample decoding using a scalar outcome.
     public func validateManagedOutcome(encodedByteCount: Int, descriptor d: PixelDataDescriptor,
-                         frameIndex: Int) -> DICOMManagedOutcome<Int> {
+                         frameIndex: Int, allowOneBit: Bool = false, allow32Bit: Bool = false) -> DICOMManagedOutcome<Int> {
         guard encodedByteCount > 0, encodedByteCount <= maximumEncodedBytes else {
             return .failure(DICOMManagedFailure(.limitExceeded, 0, encodedByteCount))
         }
         guard frameIndex >= 0, frameIndex < d.numberOfFrames,
-              d.rows > 0, d.columns > 0, d.samplesPerPixel == 1 || d.samplesPerPixel == 3,
-              d.bitsAllocated == 8 || d.bitsAllocated == 16,
-              (2...d.bitsAllocated).contains(d.bitsStored), d.highBit == d.bitsStored - 1,
+              d.rows > 0, d.columns > 0,
               d.planarConfiguration == 0 || d.planarConfiguration == 1 else {
             return .failure(DICOMManagedFailure(.invalidDescriptor, 1, frameIndex))
         }
+
         let (pixels, pixelOverflow) = d.rows.multipliedReportingOverflow(by: d.columns)
+        guard !pixelOverflow, pixels > 0, pixels <= maximumPixels else {
+            return .failure(DICOMManagedFailure(.limitExceeded, 2))
+        }
+
+        if allowOneBit && d.bitsAllocated == 1 {
+            guard d.samplesPerPixel == 1, d.bitsStored == 1, d.highBit == 0, !d.isSigned else {
+                return .failure(DICOMManagedFailure(.invalidDescriptor, 1, frameIndex))
+            }
+            let bytes = (pixels - 1) / 8 + 1
+            guard bytes > 0, bytes <= maximumDecodedBytes else {
+                return .failure(DICOMManagedFailure(.limitExceeded, 2))
+            }
+            return .success(bytes)
+        }
+
+        let validBitsAllocated = d.bitsAllocated == 8 || d.bitsAllocated == 16 || (allow32Bit && d.bitsAllocated == 32)
+        guard d.samplesPerPixel == 1 || d.samplesPerPixel == 3,
+              validBitsAllocated,
+              (2...d.bitsAllocated).contains(d.bitsStored), d.highBit == d.bitsStored - 1 else {
+            return .failure(DICOMManagedFailure(.invalidDescriptor, 1, frameIndex))
+        }
         let (samples, sampleOverflow) = pixels.multipliedReportingOverflow(by: d.samplesPerPixel)
         let (bytes, byteOverflow) = samples.multipliedReportingOverflow(by: d.bitsAllocated / 8)
-        guard !pixelOverflow, !sampleOverflow, !byteOverflow,
-              pixels <= maximumPixels, bytes > 0, bytes <= maximumDecodedBytes else {
+        guard !sampleOverflow, !byteOverflow,
+              bytes > 0, bytes <= maximumDecodedBytes else {
             return .failure(DICOMManagedFailure(.limitExceeded, 2))
         }
         return .success(bytes)

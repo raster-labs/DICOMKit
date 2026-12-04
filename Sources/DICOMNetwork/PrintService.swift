@@ -176,16 +176,51 @@ public struct PrintConfiguration: Sendable {
     public let calledAETitle: String
     public let timeout: TimeInterval
     public let colorMode: PrintColorMode
+    public let maxPDUSize: UInt32
+    public let maxCommandBytes: Int
+    public let maxDataSetBytes: Int
+    #if canImport(Network)
+    public let tlsConfiguration: TLSConfiguration?
+    #endif
     
     public init(host: String, port: UInt16, callingAETitle: String, calledAETitle: String,
-                timeout: TimeInterval = 30, colorMode: PrintColorMode = .grayscale) {
+                timeout: TimeInterval = 30, colorMode: PrintColorMode = .grayscale,
+                maxPDUSize: UInt32 = defaultMaxPDUSize,
+                maxCommandBytes: Int = 64 * 1024,
+                maxDataSetBytes: Int = 64 * 1024 * 1024) {
         self.host = host
         self.port = port
         self.callingAETitle = callingAETitle
         self.calledAETitle = calledAETitle
         self.timeout = timeout
         self.colorMode = colorMode
+        self.maxPDUSize = maxPDUSize
+        self.maxCommandBytes = maxCommandBytes
+        self.maxDataSetBytes = maxDataSetBytes
+        #if canImport(Network)
+        self.tlsConfiguration = nil
+        #endif
     }
+
+    #if canImport(Network)
+    public init(host: String, port: UInt16, callingAETitle: String, calledAETitle: String,
+                timeout: TimeInterval = 30, colorMode: PrintColorMode = .grayscale,
+                tlsConfiguration: TLSConfiguration?,
+                maxPDUSize: UInt32 = defaultMaxPDUSize,
+                maxCommandBytes: Int = 64 * 1024,
+                maxDataSetBytes: Int = 64 * 1024 * 1024) {
+        self.host = host
+        self.port = port
+        self.callingAETitle = callingAETitle
+        self.calledAETitle = calledAETitle
+        self.timeout = timeout
+        self.colorMode = colorMode
+        self.tlsConfiguration = tlsConfiguration
+        self.maxPDUSize = maxPDUSize
+        self.maxCommandBytes = maxCommandBytes
+        self.maxDataSetBytes = maxDataSetBytes
+    }
+    #endif
 }
 
 /// Print color mode.
@@ -605,6 +640,12 @@ public struct PrintResult: Sendable {
     /// last. ``printJobUID`` remains the last one for source compatibility.
     public let printJobUIDs: [String]
 
+    /// Every Image Box SOP Instance UID updated via `N-SET`, in upload order.
+    public let updatedImageBoxSOPInstanceUIDs: [String]
+
+    /// Optional Printer Status retrieved via pre-flight `N-GET` on the print association.
+    public let printerStatus: PrinterStatus?
+
     public let errorMessage: String?
 
     /// Every N-ACTION warning, in film order. A later success does not erase it.
@@ -616,27 +657,44 @@ public struct PrintResult: Sendable {
     /// The last Print Job UID of the job (see ``printJobUIDs`` for all of them).
     public var printJobUID: String? { printJobUIDs.last }
 
+    /// Canonical alias for ``filmSessionUID``.
+    public var filmSessionSOPInstanceUID: String? { filmSessionUID }
+
+    /// Canonical alias for ``filmBoxUIDs``.
+    public var filmBoxSOPInstanceUIDs: [String] { filmBoxUIDs }
+
+    /// Canonical alias for ``printJobUIDs``.
+    public var printJobSOPInstanceUIDs: [String] { printJobUIDs }
+
     public init(success: Bool, status: DIMSEStatus, filmSessionUID: String? = nil,
                 filmBoxUID: String? = nil, printJobUID: String? = nil, errorMessage: String? = nil,
-                warnings: [PrintWarning] = []) {
+                warnings: [PrintWarning] = [],
+                updatedImageBoxSOPInstanceUIDs: [String] = [],
+                printerStatus: PrinterStatus? = nil) {
         self.init(success: success,
                   status: status,
                   filmSessionUID: filmSessionUID,
                   filmBoxUIDs: filmBoxUID.map { [$0] } ?? [],
                   printJobUIDs: printJobUID.map { [$0] } ?? [],
                   errorMessage: errorMessage,
-                  warnings: warnings)
+                  warnings: warnings,
+                  updatedImageBoxSOPInstanceUIDs: updatedImageBoxSOPInstanceUIDs,
+                  printerStatus: printerStatus)
     }
 
     /// Creates a result carrying every film box / print job of a multi-film job.
     public init(success: Bool, status: DIMSEStatus, filmSessionUID: String? = nil,
                 filmBoxUIDs: [String], printJobUIDs: [String], errorMessage: String? = nil,
-                warnings: [PrintWarning] = []) {
+                warnings: [PrintWarning] = [],
+                updatedImageBoxSOPInstanceUIDs: [String] = [],
+                printerStatus: PrinterStatus? = nil) {
         self.success = success
         self.status = status
         self.filmSessionUID = filmSessionUID
         self.filmBoxUIDs = filmBoxUIDs
         self.printJobUIDs = printJobUIDs
+        self.updatedImageBoxSOPInstanceUIDs = updatedImageBoxSOPInstanceUIDs
+        self.printerStatus = printerStatus
         self.errorMessage = errorMessage
         self.warnings = warnings
     }
@@ -2507,15 +2565,7 @@ public enum DICOMPrintService {
             colorMode: configuration.colorMode)
         
         // Create association configuration
-        let associationConfig = AssociationConfiguration(
-            callingAETitle: try AETitle(configuration.callingAETitle),
-            calledAETitle: try AETitle(configuration.calledAETitle),
-            host: configuration.host,
-            port: configuration.port,
-            implementationClassUID: defaultImplementationClassUID,
-            implementationVersionName: defaultImplementationVersionName,
-            timeout: configuration.timeout
-        )
+        let associationConfig = try createPrintAssociationConfiguration(configuration)
         
         // Create association
         let association = Association(configuration: associationConfig)
@@ -2558,7 +2608,10 @@ public enum DICOMPrintService {
             }
             
             // Receive N-GET response
-            let assembler = MessageAssembler()
+            let assembler = MessageAssembler(
+                maxCommandBytes: configuration.maxCommandBytes,
+                maxDataSetBytes: configuration.maxDataSetBytes
+            )
             while true {
                 let responsePDU = try await receiveWithTimeout(
                     association: association, timeout: configuration.timeout,
@@ -2771,15 +2824,36 @@ public enum DICOMPrintService {
     private static func createPrintAssociationConfiguration(
         _ configuration: PrintConfiguration
     ) throws -> AssociationConfiguration {
+        #if canImport(Network)
         return AssociationConfiguration(
             callingAETitle: try AETitle(configuration.callingAETitle),
             calledAETitle: try AETitle(configuration.calledAETitle),
             host: configuration.host,
             port: configuration.port,
+            maxPDUSize: configuration.maxPDUSize,
             implementationClassUID: defaultImplementationClassUID,
             implementationVersionName: defaultImplementationVersionName,
-            timeout: configuration.timeout
+            timeout: configuration.timeout,
+            tlsConfiguration: configuration.tlsConfiguration,
+            maxCommandBytes: configuration.maxCommandBytes,
+            maxDataSetBytes: configuration.maxDataSetBytes,
+            readTimeout: configuration.timeout
         )
+        #else
+        return AssociationConfiguration(
+            callingAETitle: try AETitle(configuration.callingAETitle),
+            calledAETitle: try AETitle(configuration.calledAETitle),
+            host: configuration.host,
+            port: configuration.port,
+            maxPDUSize: configuration.maxPDUSize,
+            implementationClassUID: defaultImplementationClassUID,
+            implementationVersionName: defaultImplementationVersionName,
+            timeout: configuration.timeout,
+            maxCommandBytes: configuration.maxCommandBytes,
+            maxDataSetBytes: configuration.maxDataSetBytes,
+            readTimeout: configuration.timeout
+        )
+        #endif
     }
     
     /// Helper: number of image boxes an Image Display Format (2010,0010) requests.
@@ -3166,17 +3240,15 @@ public enum DICOMPrintService {
                                                explicitVR: Bool = true) -> [String] {
         guard data.count >= 8 else { return [] }
 
+        var readerParsed: [String] = []
         if let attributes = try? PrintDatasetReader(explicitVR: explicitVR).parse(data) {
-            let parsed = attributes.items(for: sequenceTag).compactMap { item in
+            readerParsed = attributes.items(for: sequenceTag).compactMap { item in
                 item.string(for: .referencedSOPInstanceUID)?
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\0 "))
             }.filter { !$0.isEmpty }
-            if !parsed.isEmpty {
-                return parsed
-            }
         }
 
-        return data.withUnsafeBytes { buffer -> [String] in
+        let scanned = data.withUnsafeBytes { buffer -> [String] in
             let count = buffer.count
 
             // Locate the sequence tag and compute the byte window it covers.
@@ -3245,6 +3317,7 @@ public enum DICOMPrintService {
             }
             return uids
         }
+        return scanned.count >= readerParsed.count ? scanned : readerParsed
     }
 
     /// Creates a Presentation LUT SOP Instance (N-CREATE) carrying either a
@@ -3788,7 +3861,10 @@ public enum DICOMPrintService {
             }
             
             // Receive N-GET response
-            let assembler = MessageAssembler()
+            let assembler = MessageAssembler(
+                maxCommandBytes: configuration.maxCommandBytes,
+                maxDataSetBytes: configuration.maxDataSetBytes
+            )
             while true {
                 let responsePDU = try await receiveWithTimeout(
                     association: association, timeout: configuration.timeout,
@@ -4024,6 +4100,9 @@ public enum DICOMPrintService {
         dataSet: Data?,
         presentationContextID: UInt8,
         timeout: TimeInterval = 30,
+        explicitVR: Bool = true,
+        maxCommandBytes: Int? = 64 * 1024,
+        maxDataSetBytes: Int? = nil,
         eventHandler: PrintEventHandler? = nil
     ) async throws -> AssembledMessage {
         let fragmenter = MessageFragmenter(maxPDUSize: negotiated.maxPDUSize)
@@ -4037,24 +4116,30 @@ public enum DICOMPrintService {
                 try await association.send(pdv: pdv)
             }
         }
-        var assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: maxCommandBytes,
+            maxDataSetBytes: maxDataSetBytes
+        )
         while true {
             let responsePDU = try await receiveWithTimeout(
                 association: association, timeout: timeout,
                 operation: "DIMSE response (\(commandSet.command.map(String.init(describing:)) ?? "unknown"))")
-            if let message = try assembler.addPDVs(from: responsePDU) {
+            let messages = try assembler.addAllPDVs(from: responsePDU)
+            for message in messages {
                 // The Print SCP may push an N-EVENT-REPORT-RQ (printer status or
                 // print-job progress) interleaved with our own responses. Handle
                 // it, acknowledge it, and keep waiting for the response we sent
                 // this request for. (PS3.7 10.1; PS3.4 H.4.)
                 if message.commandSet.command == .nEventReportRequest {
+                    let eventExplicitVR = negotiated.acceptedTransferSyntax(forContextID: message.presentationContextID)
+                        .map { $0 != implicitVRLittleEndianTransferSyntaxUID } ?? explicitVR
                     try await handleIncomingEvent(
                         association: association,
                         negotiated: negotiated,
                         message: message,
+                        explicitVR: eventExplicitVR,
                         eventHandler: eventHandler
                     )
-                    assembler = MessageAssembler()
                     continue
                 }
                 return message
@@ -4068,6 +4153,7 @@ public enum DICOMPrintService {
         association: Association,
         negotiated: NegotiatedAssociation,
         message: AssembledMessage,
+        explicitVR: Bool = true,
         eventHandler: PrintEventHandler?
     ) async throws {
         let request = NEventReportRequest(
@@ -4076,7 +4162,7 @@ public enum DICOMPrintService {
         )
 
         // Surface the decoded event to the caller.
-        eventHandler?(decodePrintEvent(from: message))
+        eventHandler?(decodePrintEvent(from: message, explicitVR: explicitVR))
 
         // A successful acknowledgement is required so the SCP can continue.
         let response = NEventReportResponse(
@@ -4102,13 +4188,13 @@ public enum DICOMPrintService {
     }
 
     /// Builds a ``PrintEvent`` from an assembled N-EVENT-REPORT-RQ message.
-    private static func decodePrintEvent(from message: AssembledMessage) -> PrintEvent {
+    private static func decodePrintEvent(from message: AssembledMessage, explicitVR: Bool = true) -> PrintEvent {
         let cmd = message.commandSet
         var printerStatusInfo: String?
         var executionStatusInfo: String?
         if let ds = message.dataSet {
-            printerStatusInfo = extractStringValue(from: ds, group: 0x2110, element: 0x0020)
-            executionStatusInfo = extractStringValue(from: ds, group: 0x2100, element: 0x0030)
+            printerStatusInfo = extractStringValue(from: ds, group: 0x2110, element: 0x0020, explicitVR: explicitVR)
+            executionStatusInfo = extractStringValue(from: ds, group: 0x2100, element: 0x0030, explicitVR: explicitVR)
         }
         return PrintEvent(
             sopClassUID: cmd.affectedSOPClassUID ?? "",
@@ -4142,6 +4228,7 @@ public enum DICOMPrintService {
         imageDescriptors: [PrintImageData],
         options: PrintOptions,
         displayFormat: PrintImageDisplayFormat,
+        queryPrinterStatus: Bool = false,
         eventHandler: PrintEventHandler? = nil,
         progressHandler: (@Sendable (PrintProgress) -> Void)? = nil
     ) async throws -> PrintResult {
@@ -4196,7 +4283,44 @@ public enum DICOMPrintService {
             let explicitVR = contexts.usesExplicitVR(sessionContext)
 
             var messageID: UInt16 = 1
-            
+
+            // ── Step 0 (optional): Pre-flight N-GET Printer Status ────────
+            var fetchedPrinterStatus: PrinterStatus?
+            if queryPrinterStatus {
+                progressHandler?(PrintProgress(
+                    phase: .queryingPrinter, progress: 0.05, message: "Querying printer status..."))
+                let printerContext = try contexts.contextID(for: printerSOPClassUID)
+                let printerExplicitVR = contexts.usesExplicitVR(printerContext)
+                let getRequest = NGetRequest(
+                    messageID: messageID,
+                    requestedSOPClassUID: printerSOPClassUID,
+                    requestedSOPInstanceUID: printerSOPInstanceUID,
+                    presentationContextID: printerContext
+                )
+                messageID += 1
+                let getResponse = try await sendAndReceive(
+                    association: association,
+                    negotiated: negotiated,
+                    commandSet: getRequest.commandSet,
+                    dataSet: nil,
+                    presentationContextID: printerContext,
+                    timeout: configuration.timeout,
+                    explicitVR: printerExplicitVR,
+                    maxCommandBytes: configuration.maxCommandBytes,
+                    maxDataSetBytes: configuration.maxDataSetBytes,
+                    eventHandler: eventHandler
+                )
+                let getRsp = NGetResponse(commandSet: getResponse.commandSet, presentationContextID: printerContext)
+                guard getRsp.status.isSuccessOrWarning else {
+                    throw DICOMNetworkError.printOperationFailed(getRsp.status, detail: errorDetail(from: getRsp.commandSet))
+                }
+                if let ds = getResponse.dataSet {
+                    fetchedPrinterStatus = parsePrinterStatus(from: ds, explicitVR: printerExplicitVR)
+                } else {
+                    fetchedPrinterStatus = PrinterStatus(status: "UNKNOWN")
+                }
+            }
+
             progressHandler?(PrintProgress(
                 phase: .creatingSession, progress: 0.1, message: "Creating print session..."))
             // ── Step 1: N-CREATE Film Session ─────────────────────────────
@@ -4225,6 +4349,9 @@ public enum DICOMPrintService {
                 dataSet: serializeElements(sessionElements, explicitVR: explicitVR),
                 presentationContextID: sessionContext,
                 timeout: configuration.timeout,
+                explicitVR: explicitVR,
+                maxCommandBytes: configuration.maxCommandBytes,
+                maxDataSetBytes: configuration.maxDataSetBytes,
                 eventHandler: eventHandler
             )
             
@@ -4265,11 +4392,13 @@ public enum DICOMPrintService {
             var allPrintJobUIDs: [String] = []
             var printWarnings: [PrintWarning] = []
             var allFilmBoxUIDs: [String] = []
+            var allUpdatedImageBoxUIDs: [String] = []
 
             let imagesPerFilm = max(1, displayFormat.imageBoxCount)
             let filmBoxCount = max(1, (images.count + imagesPerFilm - 1) / imagesPerFilm)
 
             for filmIndex in 0..<filmBoxCount {
+                try Task.checkCancellation()
                 // ── Step 2a: N-CREATE Film Box ────────────────────────────
                 let imageDisplayFormat = displayFormat.raw
 
@@ -4372,6 +4501,9 @@ public enum DICOMPrintService {
                         dataSet: serializeElements(elements, explicitVR: explicitVR),
                         presentationContextID: filmBoxContext,
                         timeout: configuration.timeout,
+                        explicitVR: explicitVR,
+                        maxCommandBytes: configuration.maxCommandBytes,
+                        maxDataSetBytes: configuration.maxDataSetBytes,
                         eventHandler: eventHandler
                     )
                     return (NCreateResponse(commandSet: response.commandSet,
@@ -4415,19 +4547,37 @@ public enum DICOMPrintService {
                     imageBoxUIDs = parseImageBoxUIDs(from: dataSetData, explicitVR: explicitVR)
                 }
                 
-                // ── Step 2b: N-SET Image Boxes ────────────────────────────
+                // ── Step 2b: N-SET Image Boxes (strict 1:1 slot-to-UID mapping, zero silent drops) ─
                 let startIndex = filmIndex * imagesPerFilm
                 let endIndex = min(startIndex + imagesPerFilm, images.count)
-                
+                let pageImageCount = endIndex - startIndex
+                guard imageBoxUIDs.count >= pageImageCount else {
+                    throw DICOMNetworkError.decodingFailed(
+                        "Print SCP returned only \(imageBoxUIDs.count) Referenced Image Box UID(s) in (2010,0510) for \(pageImageCount) image(s) on Film Box \(filmBoxUID); refusing partial film print"
+                    )
+                }
+                var seenImageBoxUIDs = Set<String>()
+
                 for (imageIndex, globalIndex) in (startIndex..<endIndex).enumerated() {
-                    guard imageIndex < imageBoxUIDs.count else { continue }
+                    try Task.checkCancellation()
 
                     progressHandler?(PrintProgress(
                         phase: .uploadingImages(current: globalIndex + 1, total: images.count),
                         progress: 0.2 + 0.65 * (Double(globalIndex + 1) / Double(images.count)),
                         message: "Uploading image \(globalIndex + 1) of \(images.count)..."))
 
-                    let imageBoxUID = imageBoxUIDs[imageIndex]
+                    let imageBoxUID = imageBoxUIDs[imageIndex].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\0"))
+                    guard !imageBoxUID.isEmpty else {
+                        throw DICOMNetworkError.decodingFailed(
+                            "Print SCP returned an empty Referenced Image Box UID at slot \(imageIndex + 1) on Film Box \(filmBoxUID)"
+                        )
+                    }
+                    guard seenImageBoxUIDs.insert(imageBoxUID).inserted else {
+                        throw DICOMNetworkError.decodingFailed(
+                            "Print SCP returned duplicate Referenced Image Box UID \(imageBoxUID) on Film Box \(filmBoxUID); refusing panel aliasing"
+                        )
+                    }
+                    allUpdatedImageBoxUIDs.append(imageBoxUID)
                     let position = UInt16(imageIndex + 1)
                     
                     var imgElements: [DataElement] = []
@@ -4507,6 +4657,9 @@ public enum DICOMPrintService {
                         dataSet: serializeElements(imgElements, explicitVR: explicitVR),
                         presentationContextID: imageBoxContext,
                         timeout: configuration.timeout,
+                        explicitVR: explicitVR,
+                        maxCommandBytes: configuration.maxCommandBytes,
+                        maxDataSetBytes: configuration.maxDataSetBytes,
                         eventHandler: eventHandler
                     )
                     
@@ -4551,6 +4704,9 @@ public enum DICOMPrintService {
                             dataSet: serializeElements(annElements, explicitVR: explicitVR),
                             presentationContextID: annotationContext,
                             timeout: configuration.timeout,
+                            explicitVR: explicitVR,
+                            maxCommandBytes: configuration.maxCommandBytes,
+                            maxDataSetBytes: configuration.maxDataSetBytes,
                             eventHandler: eventHandler
                         )
                         let annRsp = NSetResponse(commandSet: annResponse.commandSet, presentationContextID: annotationContext)
@@ -4585,6 +4741,9 @@ public enum DICOMPrintService {
                     dataSet: nil,
                     presentationContextID: filmBoxContext,
                     timeout: configuration.timeout,
+                    explicitVR: explicitVR,
+                    maxCommandBytes: configuration.maxCommandBytes,
+                    maxDataSetBytes: configuration.maxDataSetBytes,
                     eventHandler: eventHandler
                 )
                 
@@ -4631,6 +4790,9 @@ public enum DICOMPrintService {
                 dataSet: nil,
                 presentationContextID: sessionContext,
                 timeout: configuration.timeout,
+                explicitVR: explicitVR,
+                maxCommandBytes: configuration.maxCommandBytes,
+                maxDataSetBytes: configuration.maxDataSetBytes,
                 eventHandler: eventHandler
             )
             // Ignore N-DELETE status — cleanup is best-effort
@@ -4645,7 +4807,9 @@ public enum DICOMPrintService {
                 filmSessionUID: filmSessionUID,
                 filmBoxUIDs: allFilmBoxUIDs,
                 printJobUIDs: allPrintJobUIDs,
-                warnings: printWarnings
+                warnings: printWarnings,
+                updatedImageBoxSOPInstanceUIDs: allUpdatedImageBoxUIDs,
+                printerStatus: fetchedPrinterStatus
             )
         } catch {
             // P2-3: while an abort discards the SCP's box hierarchy per PS3.4,
@@ -4693,6 +4857,7 @@ public enum DICOMPrintService {
         imageData: Data,
         options: PrintOptions = .default,
         imageDescriptor: PrintImageData? = nil,
+        queryPrinterStatus: Bool = false,
         eventHandler: PrintEventHandler? = nil
     ) async throws -> PrintResult {
         return try await executePrintWorkflow(
@@ -4701,6 +4866,7 @@ public enum DICOMPrintService {
             imageDescriptors: imageDescriptor.map { [$0] } ?? [],
             options: options,
             displayFormat: PrintImageDisplayFormat(layout: PrintLayout(rows: 1, columns: 1)),
+            queryPrinterStatus: queryPrinterStatus,
             eventHandler: eventHandler
         )
     }
@@ -4734,6 +4900,7 @@ public enum DICOMPrintService {
         imageDescriptors: [PrintImageData] = [],
         layout: PrintLayout? = nil,
         displayFormat: PrintImageDisplayFormat? = nil,
+        queryPrinterStatus: Bool = false,
         eventHandler: PrintEventHandler? = nil,
         progressHandler: (@Sendable (PrintProgress) -> Void)? = nil
     ) async throws -> PrintResult {
@@ -4754,6 +4921,7 @@ public enum DICOMPrintService {
             imageDescriptors: imageDescriptors,
             options: options,
             displayFormat: resolvedFormat,
+            queryPrinterStatus: queryPrinterStatus,
             eventHandler: eventHandler,
             progressHandler: progressHandler
         )

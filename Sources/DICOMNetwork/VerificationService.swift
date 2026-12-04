@@ -802,7 +802,8 @@ public enum DICOMVerificationService {
             let response = try await performCEcho(
                 association: association,
                 presentationContextID: 1,
-                maxPDUSize: negotiated.maxPDUSize
+                maxPDUSize: negotiated.maxPDUSize,
+                timeout: configuration.timeout
             )
             
             // Release association gracefully
@@ -837,7 +838,8 @@ public enum DICOMVerificationService {
     private static func performCEcho(
         association: Association,
         presentationContextID: UInt8,
-        maxPDUSize: UInt32
+        maxPDUSize: UInt32,
+        timeout: TimeInterval
     ) async throws -> CEchoResponse {
         // Create C-ECHO request
         let request = CEchoRequest(
@@ -862,10 +864,13 @@ public enum DICOMVerificationService {
         }
         
         // Receive response
-        let assembler = MessageAssembler()
+        let assembler = MessageAssembler(
+            maxCommandBytes: association.configuration.maxCommandBytes,
+            maxDataSetBytes: association.configuration.maxDataSetBytes
+        )
         
         while true {
-            let responsePDU = try await association.receive()
+            let responsePDU = try await association.receive(timeout: timeout)
             
             if let message = try assembler.addPDVs(from: responsePDU) {
                 guard let echoResponse = message.asCEchoResponse() else {

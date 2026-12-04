@@ -461,6 +461,160 @@ extension MultipartMIME {
         }
     }
     
+    /// Strictly extracts a single binary payload from either a direct media-type response
+    /// (e.g. `application/dicom`) or a single-part `multipart/related` response per PS3.18 §8.6.1.2
+    /// and RFC 2046 §5.1.1. Rejects multi-part responses, invalid boundaries, mismatched
+    /// `Content-Length`, unsupported `Content-Encoding` / `Content-Transfer-Encoding`, or
+    /// payloads exceeding `maximumBytes`.
+    public static func extractSinglePart(
+        data rawData: Data,
+        contentType: String,
+        expectedMediaType: String = "application/dicom",
+        maximumBytes: Int
+    ) throws -> Data {
+        guard maximumBytes > 0 else {
+            throw DICOMwebError.invalidMultipart(reason: "Maximum byte limit must be positive.")
+        }
+        // Normalize non-zero-based Data slices so all range math uses 0-based indices safely.
+        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+        let normalizedExpected = expectedMediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // Split Content-Type by `;` while respecting quoted parameter values (RFC 2045).
+        var segments: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in contentType {
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+            } else if ch == ";" && !inQuotes {
+                segments.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if inQuotes {
+            throw DICOMwebError.invalidMultipart(reason: "Unterminated quoted Content-Type parameter.")
+        }
+        segments.append(current)
+
+        let topMediaType = segments.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        if topMediaType == normalizedExpected {
+            guard !data.isEmpty, data.count <= maximumBytes else {
+                throw DICOMwebError.invalidMultipart(reason: "Direct payload is empty or exceeds maximum byte limit (\(maximumBytes)).")
+            }
+            return data
+        }
+
+        let (multipartCap, capOverflow) = maximumBytes.addingReportingOverflow(64 * 1024)
+        let effectiveMultipartCap = capOverflow ? Int.max : multipartCap
+        guard topMediaType == "multipart/related", data.count <= effectiveMultipartCap else {
+            throw DICOMwebError.invalidMultipart(reason: "Response is not \(normalizedExpected) or bounded multipart/related.")
+        }
+
+        // Strict parameter parsing (no duplicate or malformed parameters)
+        var parameters: [String: String] = [:]
+        for field in segments.dropFirst() {
+            let trimmedField = field.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedField.isEmpty {
+                throw DICOMwebError.invalidMultipart(reason: "Empty Content-Type parameter in multipart response.")
+            }
+            let pair = trimmedField.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else {
+                throw DICOMwebError.invalidMultipart(reason: "Invalid Content-Type parameter in multipart response.")
+            }
+            let key = pair[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.hasPrefix("\"") && value.hasSuffix("\""), value.count >= 2 {
+                value = String(value.dropFirst().dropLast())
+            }
+            guard !key.isEmpty, !value.isEmpty, !value.contains("\""), parameters[key] == nil else {
+                throw DICOMwebError.invalidMultipart(reason: "Malformed or duplicate Content-Type parameter '\(key)'.")
+            }
+            parameters[key] = value
+        }
+
+        let declaredType = parameters["type"]?
+            .split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard declaredType == normalizedExpected,
+              let boundary = parameters["boundary"],
+              (1...70).contains(boundary.utf8.count),
+              boundary.last != " ",
+              boundary.utf8.allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                      || Array("'()+_,-./:=? ".utf8).contains($0)
+              }) else {
+            throw DICOMwebError.invalidMultipart(reason: "Invalid multipart/related type or RFC 2046 boundary.")
+        }
+
+        let opening = Data("--\(boundary)\r\n".utf8)
+        let leadingCRLFOpening = Data("\r\n--\(boundary)\r\n".utf8)
+        let headerStart: Int
+        if data.starts(with: opening) {
+            headerStart = opening.count
+        } else if data.starts(with: leadingCRLFOpening) {
+            headerStart = leadingCRLFOpening.count
+        } else {
+            throw DICOMwebError.invalidMultipart(reason: "Invalid or missing multipart opening boundary.")
+        }
+
+        let separator = Data("\r\n\r\n".utf8)
+        let headerLimit = min(data.count, headerStart + 16_384)
+        guard headerStart < headerLimit,
+              let headerEnd = data.range(of: separator, in: headerStart..<headerLimit),
+              let headerText = String(data: data[headerStart..<headerEnd.lowerBound], encoding: .ascii) else {
+            throw DICOMwebError.invalidMultipart(reason: "Invalid or missing multipart part headers.")
+        }
+
+        var headers: [String: String] = [:]
+        for line in headerText.components(separatedBy: "\r\n") {
+            guard let colon = line.firstIndex(of: ":"), colon != line.startIndex else {
+                throw DICOMwebError.invalidMultipart(reason: "Malformed part header line.")
+            }
+            let name = String(line[..<colon]).lowercased()
+            // RFC 7230 token characters for header field-names (letters, digits, hyphen, underscore, etc.)
+            guard name.utf8.allSatisfy({
+                (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+            }), headers[name] == nil else {
+                throw DICOMwebError.invalidMultipart(reason: "Invalid or duplicate part header '\(name)'.")
+            }
+            headers[name] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+
+        let partType = headers["content-type"]?.split(separator: ";", maxSplits: 1).first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        guard partType == normalizedExpected,
+              headers["content-encoding"].map({ $0.lowercased() == "identity" }) ?? true,
+              headers["content-transfer-encoding"].map({ $0.lowercased() == "binary" }) ?? true else {
+            throw DICOMwebError.invalidMultipart(reason: "Invalid part Content-Type or transfer encoding.")
+        }
+
+        let closing = Data("\r\n--\(boundary)--".utf8)
+        let ending = data.suffix(2) == Data([13, 10]) ? data.count - 2 : data.count
+        guard ending >= closing.count,
+              data[(ending - closing.count)..<ending] == closing,
+              headerEnd.upperBound < ending - closing.count else {
+            throw DICOMwebError.invalidMultipart(reason: "Incomplete multipart/related closing boundary.")
+        }
+
+        let body = Data(data[headerEnd.upperBound..<(ending - closing.count)])
+        guard body.count <= maximumBytes,
+              body.range(of: Data("\r\n--\(boundary)\r\n".utf8)) == nil,
+              body.range(of: closing) == nil else {
+            throw DICOMwebError.invalidMultipart(reason: "Multipart response contains multiple parts or exceeds maximum byte limit.")
+        }
+
+        if let lengthHeader = headers["content-length"] {
+            guard Int(lengthHeader) == body.count else {
+                throw DICOMwebError.invalidMultipart(reason: "Part Content-Length mismatch.")
+            }
+        }
+        return body
+    }
+
     /// Creates a builder for this multipart message
     public static func builder() -> Builder {
         return Builder()
