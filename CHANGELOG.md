@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-04
+
+### Fixed
+
+- Restrict strict-mode CP-246 undefined-length `UN` sequence admission in `DICOMParser` strictly to private (odd-group) tags so even-group standard elements erroneously encoded as `VR = UN` with length `0xFFFFFFFF` are rejected fail-closed.
+
 ## [3.3.0] - 2026-12-04
 
 ### Added

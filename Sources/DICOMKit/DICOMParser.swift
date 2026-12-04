@@ -1157,8 +1157,8 @@ struct DICOMParser: ~Copyable {
 
         if case .failure(let failure) = validateLength(valueLength) { return .failure(failure) }
         if valueLength == 0xFFFFFFFF && vr != .SQ && isStrict {
-            let isCP246UNSequence = (vr == .UN && nextTagIsSequenceItemOrDelimiter())
-            if !isCP246UNSequence {
+            let isCP246PrivateUN = (vr == .UN && tag.isPrivate && nextTagIsSequenceItemOrDelimiter())
+            if !isCP246PrivateUN {
                 return .failure(DICOMParserFailure.malformed(offset: offset, reason: .undefinedNonSequence))
             }
         }
@@ -1259,8 +1259,8 @@ struct DICOMParser: ~Copyable {
         
         if case .failure(let failure) = validateLength(valueLength) { return .failure(failure) }
         if valueLength == 0xFFFFFFFF && vr != .SQ && isStrict {
-            let isCP246UNSequence = (vr == .UN && nextTagIsSequenceItemOrDelimiter())
-            if !isCP246UNSequence {
+            let isCP246PrivateUN = (vr == .UN && tag.isPrivate && nextTagIsSequenceItemOrDelimiter())
+            if !isCP246PrivateUN {
                 return .failure(DICOMParserFailure.malformed(offset: offset, reason: .undefinedNonSequence))
             }
         }
