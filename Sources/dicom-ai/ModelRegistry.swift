@@ -97,10 +97,15 @@ class ModelRegistry {
     
     /// Get the config directory for storing the registry
     private static func getConfigDirectory() throws -> URL {
-        #if os(macOS) || os(iOS)
+        #if os(macOS) || os(Linux)
         let homeDir = FileManager.default.homeDirectoryForCurrentUser
+        #elseif os(iOS) || os(tvOS) || os(visionOS)
+        let homeDir = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        #else
+        throw RegistryError.unsupportedPlatform
+        #endif
         let configDir = homeDir.appendingPathComponent(".dicomkit")
-        
+
         // Create directory if it doesn't exist
         if !FileManager.default.fileExists(atPath: configDir.path) {
             try FileManager.default.createDirectory(
@@ -109,11 +114,8 @@ class ModelRegistry {
                 attributes: nil
             )
         }
-        
+
         return configDir
-        #else
-        throw RegistryError.unsupportedPlatform
-        #endif
     }
     
     /// Load the registry from disk

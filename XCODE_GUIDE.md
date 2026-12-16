@@ -53,11 +53,11 @@ DICOMKit uses Swift Package Manager (SPM), which Xcode supports natively.
 
 To build all libraries in the package:
 
-1. Select the **DICOMKit** scheme from the scheme selector (top-left of Xcode window)
+1. Select a library scheme from the scheme selector (top-left of Xcode window), such as **DICOMKit** or **DICOMPrintKit** (cross-platform), or **DICOMStudio** (macOS-only desktop UI).
 2. Select your target device/simulator:
-   - **My Mac** for macOS
-   - Any iOS Simulator for iOS
-   - Any visionOS Simulator for visionOS
+   - **My Mac** for macOS (required for `DICOMStudio` and the `dicom-*` CLI tools)
+   - Any iOS Simulator or generic iOS device for cross-platform library products (`DICOMCore`, `DICOMDictionary`, `DICOMKit`, `DICOMNetwork`, `DICOMWeb`, `DICOMRenderKit`, `DICOMPrintKit`, `DICOMPrintCommandSupport`)
+   - Any visionOS Simulator for visionOS library targets
 3. Build using one of these methods:
    - Press ⌘B
    - Select **Product → Build**
@@ -176,12 +176,11 @@ This can occur with complex Swift code. Try:
 - Delete derived data: `rm -rf ~/Library/Developer/Xcode/DerivedData`
 - Restart Xcode
 
-#### "No such module 'DICOMKit'"
+#### "No such module 'DICOMKit'" or macOS-only UI errors on iOS
 
-Ensure you're building for a supported platform:
-- iOS 17.0+
-- macOS 14.0+
-- visionOS 1.0+
+Ensure you're building a supported target for your destination:
+- Cross-platform library products (`DICOMCore`, `DICOMDictionary`, `DICOMKit`, `DICOMNetwork`, `DICOMWeb`, `DICOMRenderKit`, `DICOMPrintKit`, `DICOMPrintCommandSupport`) target iOS 26.0+, macOS 26.0+, tvOS 26.0+, and visionOS 26.0+.
+- `DICOMStudio` is the **macOS-only** desktop UI target (using AppKit split views and panels); select **My Mac** (or open `DICOMStudio.xcodeproj`) when building or running it in Xcode.
 
 Check the scheme's destination selector matches a supported platform.
 

@@ -2,7 +2,7 @@
 
 ## Overview
 
-DICOM Studio is a macOS/iOS SwiftUI application showcasing DICOMKit (v3.2.1, targeting macOS 26.0+ and iOS 26.0+). It follows **MVVM** (Model–View–ViewModel) with a service layer, using Swift 6.4 strict concurrency and the `@Observable` macro.
+DICOM Studio is a macOS SwiftUI/AppKit desktop application showcasing DICOMKit (targeting macOS 26.0+). It follows **MVVM** (Model–View–ViewModel) with a service layer, using Swift 6.4 strict concurrency and the `@Observable` macro. Everything a cross-platform iOS/tvOS/visionOS consumer needs lives in the core library products (`DICOMCore`, `DICOMDictionary`, `DICOMKit`, `DICOMNetwork`, `DICOMWeb`, `DICOMRenderKit`, `DICOMPrintKit`, `DICOMPrintCommandSupport`).
 
 ## Directory Structure
 
@@ -197,9 +197,9 @@ Port scanning is different: it probes ports concurrently (up to N parallel Swift
 
 | Layer | Linux | macOS | iOS | visionOS |
 |-------|-------|-------|-----|----------|
-| Models | ✅ | ✅ | ✅ | ✅ |
-| Services | ✅ | ✅ | ✅ | ✅ |
-| ViewModels | ✅ | ✅ | ✅ | ✅ |
-| Views | ❌ | ✅ | ✅ | ✅ |
-| Components | ❌ | ✅ | ✅ | ✅ |
-| Tests | ✅ | ✅ | ✅ | ✅ |
+| Models | ✅ | ✅ | ❌ (`DICOMStudio` is macOS-only) | ❌ |
+| Services | ❌ (macOS `Process` / AppKit integration) | ✅ | ❌ | ❌ |
+| ViewModels | ❌ | ✅ | ❌ | ❌ |
+| Views | ❌ (`AppKit` split views / panels) | ✅ | ❌ | ❌ |
+| Components | ❌ | ✅ | ❌ | ❌ |
+| Tests | ❌ | ✅ | ❌ | ❌ |

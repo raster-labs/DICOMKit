@@ -19,7 +19,12 @@ public struct PrintCommandContext: Sendable {
             return URL(fileURLWithPath: path, isDirectory: true)
         }
         #endif
-        return FileManager.default.homeDirectoryForCurrentUser
+        #if os(macOS) || os(Linux)
+        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+        #else
+        let homeDirectory = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        #endif
+        return homeDirectory
             .appendingPathComponent(".config/dicomkit", isDirectory: true)
     }
 

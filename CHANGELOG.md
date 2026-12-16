@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Guard `FileManager.default.homeDirectoryForCurrentUser` in `DICOMPrintCommandSupport` (`PrintCommandContext.defaultSettingsDirectory`) and `dicom-ai` (`ModelRegistry.getConfigDirectory()`) with `#if os(macOS) || os(Linux)` and fall back to `NSHomeDirectory()` on sandboxed Apple platforms (`iOS`, `tvOS`, `visionOS`, `watchOS`) so cross-platform iOS builds no longer fail with `'homeDirectoryForCurrentUser' is unavailable in iOS`.
+
 ## [3.3.1] - 2026-12-04
 
 ### Fixed
